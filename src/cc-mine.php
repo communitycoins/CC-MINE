@@ -1,8 +1,110 @@
 <?php
-/*[CC-Stratum-2-002]
+/* [CC-Stratum-3-091-2]
 CommunityCoins Stratum PHP Skeleton
 
-Prototype files, merged in this first release:
+Changes:
+- Moves worker identity/public-key validation out of the VARDIFF hot path: authorize initializes workerIdentity once; suggest_difficulty and vardiff reuse that cached identity.
+- Makes local addressToScriptPubKey coin-prefix aware: configured P2PKH/P2SH addressVersions are now required before Base58 addresses are accepted.
+- Removes obsolete coinbaseMessage, keeps coinbaseTag as the only coinbase text hook, and moves name/symbol to optional meta config for conf.php overrides.
+- Converts mining_stats.log SUMMARY to true interval telemetry: intervalElapsed, intervalSubmits, intervalAccepted, intervalHighHash, intervalWorkDiff, intervalEstimatedMHs, intervalAvgSubmitTime, activeWorkers.
+- Adds timestamp normalization for log helpers so every emitted log line starts with a timestamp without duplicating existing mining-style timestamps.
+- Suppresses pre-subscribe connection lifecycle noise: raw TCP connect and disconnect-before-subscribe are no longer written to stratum.log or stratumDebug.log.
+- Adds logs/achievements.log for accepted blocks: time, block/height, finder,
+  network difficulty, submitted job difficulty, job, ntime and nonce.
+- Moves non-high-hash mining events out of mining_stats.log into logs/mining_events.log.
+  mining_stats.log now contains only interval SUMMARY lines suitable for feeds/graphs.
+- Moves stratum.log and stratumDebug.log into the logs/ subdirectory.
+- Adds DEBUG_STRATUM_DEBUG switch for stratumDebug.log output.
+- Defaults forensic logs off: DEBUG_CORE_PRECHECK=false and DEBUG_HEADER_EQUIVALENCE=false.
+  Their log files are only touched when their switches are enabled.
+- Stores pendingSuggestedDifficulty when mining.suggest_difficulty arrives
+  before mining.subscribe; the value is applied once the handshake completes
+  instead of being overwritten by the subscribe/authorize defaults.
+- Single handshake notify: subscribe and authorize no longer each push a job.
+  The first mining.notify is sent only when the connection is both subscribed
+  and authorized (regardless of message order). This removes the duplicate
+  notify after authorize while keeping the worker reward address correct:
+  the old subscribe-time job had no worker yet and would pay the pool address.
+- Adds vardiff.maxInitialNetworkDifficultyFraction (default 0.10) as a
+  stricter cap for the initial/preferred difficulty (suggest_difficulty,
+  d= password, remembered values) than the runtime cap of
+  maxNetworkDifficultyFraction (0.50), so a fresh session always produces
+  early shares before vardiff takes over. Implemented in
+  clampInitialDifficulty(), wrapping clampDifficulty().
+- Initial difficulty priority at handshake completion:
+  password d=/diff= > suggested difficulty > remembered (relieved) > base.
+- Adds non-Stratum preamble detection on the first received bytes per connection:
+  TLS ClientHello (stratum+ssl attempts), HTTP probes (GET/POST/HEAD/CONNECT),
+  and other binary garbage are logged as FIRSTBYTES hex and the connection is
+  closed quietly, without JSON error replies and without ban score.
+- Honors miner-preferred difficulty: mining.suggest_difficulty value is now
+  applied (clamped to vardiff min/max and the network-aware cap) when the new
+  config switch vardiff.honorSuggestDifficulty is true (default). Set it to
+  false to restore the 3-075 ignore behavior.
+- Parses d=N / diff=N from the mining.authorize password field (MRR/NiceHash
+  convention, e.g. "x;d=512") and uses it as the session start difficulty,
+  taking precedence over the remembered-difficulty logic.
+- mining.configure now echoes each requested extension as false (e.g.
+  {"version-rolling": false}) instead of returning an empty result.
+- mining.extranonce.subscribe now returns false because this server never
+  sends mining.set_extranonce; this is more honest toward proxies.
+- Adds parsePasswordDifficulty() and clampDifficulty() helpers shared by
+  suggest_difficulty handling and authorize password parsing; the existing
+  vardiff adjustment logic in updateVardiffOnSubmit() is unchanged.
+- Sends Stratum-formatted notify prevhash to miners by reversing bytes inside 32-bit words of the internal prevhash.
+- Keeps internal prevhash unchanged for Core submitblock/header reconstruction.
+- Replaces merkle branch construction with the Slush/Python steps algorithm that includes the coinbase placeholder.
+- Ignores mining.suggest_difficulty without resetting vardiff/session difficulty.
+- Restores buildMiningHeaderHex() as Python serialize_header()-style diagnostics while buildSubmitHeaderHex() remains Core wire-format.
+- Adds visible startup version/PID logging to make stale PHP processes easier to detect.
+- Adds logs/header_equivalence.log to compare miner-facing miningHeaderHex with Core submitHeaderHex per submit.
+- Logs word-swapped mining header and equivalence flags so Stratum header/hash representation can be compared against submitblock header serialization.
+- Leaves Core proposal/submitblock precheck behavior unchanged.
+- Adds logs/core_precheck_trace.log for unconditional submit-flow checkpoints.
+- Writes PRECHECK_ENTER immediately when mining.submit is received.
+- Writes PRECHECK_VALIDATED, PRECHECK_PROPOSAL_START, PRECHECK_PROPOSAL_DONE, PRECHECK_SUBMITBLOCK_START, PRECHECK_SUBMITBLOCK_DONE, and PRECHECK_LOG_DONE.
+- Extends CORE_PRECHECK_INIT with the trace log path.
+- Keeps compact core_precheck.log and suspicious-only core_precheck_errors.log from 3-028.
+- Adds Core proposal-mode precheck before submitblock.
+- Adds compact logs/core_precheck.log with one line per submit.
+- Adds logs/core_precheck_errors.log for suspicious proposal/submit results with reconstruction details.
+- Adds optional DEBUG_CORE_SUBMITHEADER switch for submitheader diagnostics, disabled by default.
+- Adds explicit initial/reconnect difficulty diagnostics for worker validity, remembered difficulty, relief factor, and chosen startup difficulty.
+- Tracks submittedJobDiff separately from nextSessionDiff so mining_stats.log no longer confuses the difficulty used for submitted work with the difficulty assigned for the next job.
+- Logs vardiff interval/current/new values into session state for later monitoring.
+- Removes localPowDebug() from the submit validation flow; Stratum no longer performs algorithm-specific PoW hashing.
+- Separates miner/debug header construction from Core submitblock header construction.
+- Adds buildMiningHeaderHex() for diagnostics only.
+- Adds buildSubmitHeaderHex() for Bitcoin/Litecoin wire-format header serialization.
+- Changes buildBlockHex() to construct the submitblock header internally from job + merkleRoot + ntime + nonce.
+- Keeps debugging/telemetry, but makes submitblock/Core the validation authority.
+- surgical test: merkleRoot is byte-reversed in buildBlockHeaderHex()
+- removed old hash-scrypt.c appendix
+- added Python hashlib.scrypt one-liner note
+- test patch: buildBlockHeaderHex uses Stratum/BFGMiner field hex for version, ntime, nbits, nonce without extra uint32/swapEndian conversion
+- Adds DEBUG_LOCAL_POW diagnostics.
+- Extends LOCAL_POW with byte-order target comparisons for BFGMiner comparison.
+- Embeds a pure-PHP Litecoin-style scrypt_1024_1_1_256 implementation for debugging.
+- Logs LOCAL_POW lines with reconstructed header hash, display hash, network target, and approximate achieved difficulty.
+- Does not use the local hash to accept/reject shares; Core remains the block-validation authority.
+- Adds session lifecycle instrumentation.
+- closeClient() logs disconnect reason and session state.
+- socket read/write failures are labelled.
+- subscribe/authorize lifecycle events are logged.
+- sendCurrentNotify() reports write failures.
+- mining_stats.log telemetry retained.
+- VARDIFF set_difficulty + fresh notify retained.
+- unique coinbase/job data retained.
+- authorize uses session difficulty.
+- restored quiet mining_stats.log telemetry
+- keeps periodic SUMMARY logging for mining probability and VARDIFF diagnostics
+- keeps EVENT logging for accepted/stale/duplicate/other
+- keeps VARDIFF no-notify behavior to avoid duplicate work regeneration
+- keeps merkle/header serialization fix from CC-Stratum-2-082
+- keeps header debug hooks for BFGMiner/CC-MINE header comparison
+- vardiff-no-notify/header-debug synchronized version
+
+Original files:
 
 1. stratumData.php
    - global configuration
@@ -48,21 +150,33 @@ Naming policy:
    stratumData.php
    ========================= */
 
+define('CC_STRATUM_VERSION', 'CC-Stratum-3-091');
+define('CC_STRATUM_VERSION_SUMMARY', 'Cached worker identity; coin-prefix-aware address decoding; coinbaseTag-only config; interval mining_stats telemetry.');
+
 $config = [
+    'meta' => [
+        // Optional display metadata. Set real values in conf.php, not in the
+        // generic miner core. These values must never affect consensus logic.
+        'name' => '',
+        'symbol' => '',
+    ],
     'coin' => [
-        'name' => 'eGulden',
-        'symbol' => 'EFL',
         'algo' => 'scrypt',
         'powHashRpc' => '',
         'powHashMode' => 'helper',
         'powHashHelper' => __DIR__ . '/hash-scrypt',
         'submitBlockRpc' => 'submitblock',
-        'coinbaseMessage' => '/CommunityCoins/',
-        'coinbaseTag' => '/CommunityCoins/',
+        'coinbaseTag' => 'https://communitycoins.org/CC-MINE|',
         'extranoncePlaceholderBytes' => 8,
         'poolRewardAddress' => '',
         'rewardScriptPubKey' => '', // optional; if empty, derived from poolRewardAddress
-        'addressVersions' => [], // empty = accept any valid Base58Check P2PKH-length address for now
+        // Required when CC-MINE locally decodes Base58 payout/worker addresses.
+        // Use a flat list for legacy P2PKH-only configs, or p2pkh/p2sh lists.
+        // Example for EFL/LTC-style P2PKH: ['p2pkh' => [48], 'p2sh' => []].
+        'addressVersions' => [
+            'p2pkh' => [],
+            'p2sh' => [],
+        ],
     ],
     'root' => __DIR__ . '/',
     'debug' => true,
@@ -80,6 +194,22 @@ $config = [
     'vardiff' => [
         'enabled' => true,
         'testModeAcceptAllSubmits' => false,
+
+        // [CC-Stratum-3-075-01]
+        // Miner-preferred difficulty. When true, mining.suggest_difficulty and
+        // d=N / diff=N in the authorize password are applied (clamped between
+        // minDifficulty/maxDifficulty and the network-aware cap). Rented rigs
+        // (miningrigrentals/NiceHash) use this to skip the slow vardiff ramp-up
+        // from poolTarget. Set to false to ignore miner preferences entirely.
+        'honorSuggestDifficulty' => true,
+
+        // [CC-Stratum-3-075-02]
+        // Stricter cap for the *initial* difficulty chosen at handshake time
+        // (suggest_difficulty, d= password, remembered values). Runtime vardiff
+        // may still climb to maxNetworkDifficultyFraction (0.50); a fresh
+        // session is capped lower so it always produces early shares and the
+        // share/submit dialog can be observed before vardiff takes over.
+        'maxInitialNetworkDifficultyFraction' => 0.10,
 
         // Normal heartbeat: keep miners submitting roughly once per minute.
         'targetSeconds' => 60,
@@ -112,20 +242,42 @@ $config = [
     ],
 ];
 
-if (!defined('DEBUG_2')) {
-    define('DEBUG_2', true);
+// Local deployment overrides. conf.php may set daemon credentials, payout
+// address, addressVersions and optional meta name/symbol without editing this
+// generic miner core.
+$localConfigFile = __DIR__ . '/conf.php';
+if (is_readable($localConfigFile)) {
+    require $localConfigFile;
 }
 
-// DEBUG_2 policy:
-// - high-hash submits are normal and can be very frequent, so they are summarized only.
-// - accepted/stale/duplicate/other are logged immediately with full details.
-if (!defined('DEBUG_2_LOG_HIGH_HASH')) {
-    define('DEBUG_2_LOG_HIGH_HASH', false);
-}
+// Header comparison diagnostics for CC-MINE vs BFGMiner.
+// Turn off after collecting enough comparison data.
+define('DEBUG_HEADER', true);
 
-if (!defined('DEBUG_2_SUMMARY_SECONDS')) {
-    define('DEBUG_2_SUMMARY_SECONDS', 300);
-}
+// Header equivalence diagnostics. This is intentionally separate from
+// stratumDebug.log and Core precheck logs because it targets one question:
+// does the miner-facing header transform into the exact Core submit header?
+define('DEBUG_HEADER_EQUIVALENCE', false);
+
+// Quiet mining telemetry. This writes compact interval summaries only.
+define('DEBUG_2', true);
+define('DEBUG_2_SUMMARY_SECONDS', 300);
+
+// Compact Core validation/precheck telemetry.
+// Proposal mode is useful because it asks Core to validate the reconstructed block
+// without treating this as the final mining submit path.
+define('DEBUG_CORE_PRECHECK', false);
+
+// Optional header-only RPC diagnostic. Disabled by default because ordinary
+// vardiff shares normally do not meet network PoW and may add noise.
+define('DEBUG_CORE_SUBMITHEADER', false);
+
+// General stratum debug log. Disable for production/monitor-only mode.
+define('DEBUG_STRATUM_DEBUG', true);
+
+// Expensive but invaluable: local Litecoin-style scrypt PoW diagnostics.
+// Intended only during debugging. Does not affect acceptance logic.
+define('DEBUG_LOCAL_POW', false);
 
 $stratum = [
     'nextClientId' => 1,
@@ -136,6 +288,28 @@ $stratum = [
 $sessions = [];
 $workers = [];
 $jobs = [];
+
+$miningStats = [
+    'startTime' => 0,
+    'lastSummaryTime' => 0,
+    'total' => 0,
+    'highHash' => 0,
+    'accepted' => 0,
+    'stale' => 0,
+    'duplicate' => 0,
+    'other' => 0,
+    'workDiffSum' => 0.0,
+    'expectedBlocks' => 0.0,
+
+    // [CC-Stratum-3-091]
+    // Snapshot counters for interval-based SUMMARY lines. Lifetime counters
+    // remain useful internally, but mining_stats.log reports only the most
+    // recent interval so miner churn does not pollute current telemetry.
+    'lastSummaryTotal' => 0,
+    'lastSummaryHighHash' => 0,
+    'lastSummaryAccepted' => 0,
+    'lastSummaryWorkDiffSum' => 0.0,
+];
 
 $template = [
     'jobId' => null,
@@ -177,7 +351,10 @@ function handleSocketRequests($deadline)
         }
 
         stream_set_blocking($server, false);
-        L('Stratum server listening on port ' . $config['listenPort']);
+        L('Stratum server listening on port ' . $config['listenPort'] .
+            ' version=' . (defined('CC_STRATUM_VERSION') ? CC_STRATUM_VERSION : 'unknown') .
+            ' pid=' . (function_exists('getmypid') ? getmypid() : 'unknown'));
+        initializeCorePrecheckLogs();
     }
 
     while (microtime(true) < $deadline) {
@@ -223,7 +400,6 @@ function handleSocketRequests($deadline)
                     $clients[$connectionId] = $client;
                     $buffers[$connectionId] = '';
                     createSession($connectionId);
-                    L('Miner connected: ' . $connectionId);
                 }
                 continue;
             }
@@ -232,7 +408,7 @@ function handleSocketRequests($deadline)
             $chunk = fread($sock, 8192);
 
             if ($chunk === false || ($chunk === '' && feof($sock))) {
-                closeClient($connectionId, $clients, $buffers);
+                closeClient($connectionId, $clients, $buffers, 'read_eof');
                 continue;
             }
 
@@ -242,6 +418,24 @@ function handleSocketRequests($deadline)
 
             touchSession($connectionId);
             $buffers[$connectionId] .= $chunk;
+
+            // [CC-Stratum-3-075-01]
+            // Inspect the first received bytes of every connection exactly once.
+            // TLS handshakes (miners trying stratum+ssl), HTTP probes (pool
+            // checkers/proxies) and other binary garbage are not Stratum and
+            // would otherwise produce JSON error replies plus ban score for
+            // clients that legitimately retry in plaintext afterwards.
+            if (isset($sessions[$connectionId]) && empty($sessions[$connectionId]['preambleChecked'])) {
+                $sessions[$connectionId]['preambleChecked'] = true;
+                $preambleReason = detectNonStratumPreamble($buffers[$connectionId]);
+                D('FIRSTBYTES connection=' . $connectionId .
+                    ' hex=' . bin2hex(substr($buffers[$connectionId], 0, 16)) .
+                    ' verdict=' . ($preambleReason === '' ? 'stratum' : $preambleReason));
+                if ($preambleReason !== '') {
+                    closeClient($connectionId, $clients, $buffers, $preambleReason);
+                    continue;
+                }
+            }
 
             while (($pos = strpos($buffers[$connectionId], "\n")) !== false) {
                 $line = substr($buffers[$connectionId], 0, $pos);
@@ -259,9 +453,14 @@ function handleSocketRequests($deadline)
                     if ($response === null) {
                         continue;
                     }
-                    fwrite($sock, $response . "\n");
+                    $written = @fwrite($sock, $response . "\n");
+                    if ($written === false || $written === 0) {
+                        D('WRITE_FAIL connection=' . $connectionId . ' bytes=' . strlen($response));
+                        closeClient($connectionId, $clients, $buffers, 'write_failed');
+                        continue 2;
+                    }
                 }
-                fflush($sock);
+                @fflush($sock);
             }
         }
     }
@@ -273,6 +472,10 @@ function createSession($connectionId)
 
     $sessions[$connectionId] = [
         'subscribed' => false,
+        'authorized' => false,
+        'handshakeNotifySent' => false,
+        'preambleChecked' => false,
+        'pendingSuggestedDifficulty' => 0.0,
         'extranonce1' => null,
         'difficulty' => isset($config['poolTarget']) ? $config['poolTarget'] : 1,
         'lastSeen' => time(),
@@ -280,9 +483,6 @@ function createSession($connectionId)
         'worker' => null,
         'shareCount' => 0,
         'lastShareTime' => 0,
-        'lastStatsSubmitTime' => 0,
-        'lastStatsSubmitInterval' => 0,
-        'lastStatsEffectiveHashrate' => 0,
         'lastDifficultyChange' => 0,
         'submits' => [],
         'banScore' => 0,
@@ -340,8 +540,6 @@ function maintainTemplate(&$clients)
     D('TEMPLATE newPrevhash=' . $newPrevhash . ' oldPrevhash=' . $lastPrevhash);
     L('New daemon template detected prevhash=' . $newPrevhash);
 
-    auditTemplatePrevhash($gbt, 'checkForNewTemplate');
-
     if (!refreshTemplateFromGbt($gbt)) {
         L('Template refresh failed');
         return;
@@ -360,11 +558,21 @@ function broadcastCurrentNotify(&$clients, $cleanJobs)
             continue;
         }
 
+        // [CC-Stratum-3-075-02]
+        // Same handshake rule as subscribe/authorize: never push work to a
+        // session without a worker, because the job's coinbase reward script
+        // would fall back to the pool address.
+        if (empty($sessions[$connectionId]['authorized'])) {
+            D('NOTIFY_SKIP connection=' . $connectionId . ' reason=not_authorized');
+            continue;
+        }
+
         // DEBUG POW
         D('NOTIFY connection=' . $connectionId . ' job=' . $GLOBALS['template']['jobId'] . ' clean=' . ($cleanJobs ? 'true' : 'false') . ' diff=' . (isset($GLOBALS['sessions'][$connectionId]['difficulty']) ? $GLOBALS['sessions'][$connectionId]['difficulty'] : '?') . ' prevhash=' . $GLOBALS['template']['prevhash']);
 
-        sendCurrentNotify($sock, $connectionId, $cleanJobs);
-        $sessions[$connectionId]['lastNotify'] = time();
+        if (sendCurrentNotify($sock, $connectionId, $cleanJobs)) {
+            $sessions[$connectionId]['lastNotify'] = time();
+        }
     }
 }
 
@@ -378,7 +586,7 @@ function maintainClients(&$clients, &$buffers)
 
     foreach ($clients as $connectionId => $sock) {
         if (!isset($sessions[$connectionId])) {
-            closeClient($connectionId, $clients, $buffers);
+            closeClient($connectionId, $clients, $buffers, 'missing_session');
             continue;
         }
 
@@ -387,12 +595,12 @@ function maintainClients(&$clients, &$buffers)
 
         if (!empty($sessions[$connectionId]['bannedUntil']) && $sessions[$connectionId]['bannedUntil'] > $now) {
             L('Miner banned and disconnected: ' . $connectionId);
-            closeClient($connectionId, $clients, $buffers);
+            closeClient($connectionId, $clients, $buffers, 'banned');
             continue;
         }
 
         if (($now - $lastSeen) > $closeAfter) {
-            closeClient($connectionId, $clients, $buffers);
+            closeClient($connectionId, $clients, $buffers, 'idle_timeout');
             continue;
         }
 
@@ -407,18 +615,109 @@ function maintainClients(&$clients, &$buffers)
     }
 }
 
-function closeClient($connectionId, &$clients, &$buffers)
+function closeClient($connectionId, &$clients, &$buffers, $reason = 'unknown')
 {
     global $sessions;
 
+    $now = time();
+    $state = sessionLifecycleState($connectionId, $now);
+
     if (isset($clients[$connectionId])) {
-        fclose($clients[$connectionId]);
+        @fclose($clients[$connectionId]);
         unset($clients[$connectionId]);
     }
     unset($buffers[$connectionId]);
     unset($sessions[$connectionId]);
 
-    L('Miner disconnected: ' . $connectionId);
+    if (shouldLogConnectionLifecycleState($state)) {
+        L('Miner disconnected: ' . $connectionId . ' reason=' . $reason . ' ' . $state);
+    }
+}
+
+function shouldLogConnectionLifecycleState($state)
+{
+    // [CC-Stratum-3-091]
+    // Raw internet noise usually connects and closes before mining.subscribe.
+    // Keep stratum.log readable by logging disconnect lifecycle only once a
+    // real Stratum session has begun, or when useful miner identity/activity
+    // exists. This also keeps the same noise out of stratumDebug.log because
+    // pre-subscribe connect/session-create debug logging is no longer emitted.
+    if (strpos($state, 'subscribed=yes') !== false) {
+        return true;
+    }
+    if (preg_match('/shares=([1-9][0-9]*)/', $state)) {
+        return true;
+    }
+    if (strpos($state, 'worker=-') === false && strpos($state, 'session=missing') === false) {
+        return true;
+    }
+    return false;
+}
+
+function sessionLifecycleState($connectionId, $now = null)
+{
+    global $sessions;
+
+    if ($now === null) {
+        $now = time();
+    }
+
+    if (!isset($sessions[$connectionId])) {
+        return 'session=missing';
+    }
+
+    $s = $sessions[$connectionId];
+    $worker = isset($s['worker']) && $s['worker'] !== null ? $s['worker'] : '-';
+    $diff = isset($s['difficulty']) ? $s['difficulty'] : '?';
+    $subscribed = !empty($s['subscribed']) ? 'yes' : 'no';
+    $shareCount = isset($s['shareCount']) ? $s['shareCount'] : 0;
+    $lastSeenAge = isset($s['lastSeen']) ? ($now - $s['lastSeen']) : '?';
+    $lastShareAge = !empty($s['lastShareTime']) ? ($now - $s['lastShareTime']) : 'never';
+    $lastNotifyAge = !empty($s['lastNotify']) ? ($now - $s['lastNotify']) : 'never';
+    $banScore = isset($s['banScore']) ? $s['banScore'] : 0;
+
+    return 'worker=' . $worker .
+        ' subscribed=' . $subscribed .
+        ' diff=' . $diff .
+        ' shares=' . $shareCount .
+        ' lastSeenAge=' . $lastSeenAge .
+        ' lastShareAge=' . $lastShareAge .
+        ' lastNotifyAge=' . $lastNotifyAge .
+        ' banScore=' . $banScore;
+}
+
+function detectNonStratumPreamble($buffer)
+{
+    // [CC-Stratum-3-075-01]
+    // Classify the very first bytes of a fresh connection. Returns '' when the
+    // data looks like (the start of) a Stratum JSON line, otherwise a short
+    // close-reason string used by closeClient().
+    if ($buffer === '') {
+        return '';
+    }
+
+    $b0 = ord($buffer[0]);
+
+    // TLS record layer: ContentType=handshake (0x16), major version 0x03.
+    // Seen when miners/rentals connect with stratum+ssl:// to a plain port.
+    if ($b0 === 0x16 && strlen($buffer) >= 2 && ord($buffer[1]) === 0x03) {
+        return 'tls_handshake';
+    }
+
+    // Plain HTTP probes (pool checkers, browsers, proxy CONNECT attempts).
+    foreach (['GET ', 'POST ', 'HEAD ', 'PUT ', 'CONNECT ', 'OPTIONS '] as $verb) {
+        if (strncmp($buffer, $verb, strlen($verb)) === 0) {
+            return 'http_probe';
+        }
+    }
+
+    // Stratum requests are printable JSON lines. Any other control byte at the
+    // start of the stream is binary garbage (port scans, wrong protocol).
+    if ($b0 < 0x20 && $b0 !== 0x0a && $b0 !== 0x0d && $b0 !== 0x09) {
+        return 'binary_garbage';
+    }
+
+    return '';
 }
 
 function handleClientRequest($connectionId, $line)
@@ -480,11 +779,29 @@ function handleSubscribe($connectionId, $request)
 
     $sessions[$connectionId]['subscribed'] = true;
     $sessions[$connectionId]['extranonce1'] = $extranonce1;
-    $sessions[$connectionId]['difficulty'] = $config['poolTarget'];
+
+    // [CC-Stratum-3-075-02]
+    // Do not blindly reset to poolTarget: a suggest_difficulty or an authorize
+    // (with d= password / remembered difficulty) may already have arrived.
+    if (empty($sessions[$connectionId]['authorized'])) {
+        $pending = isset($sessions[$connectionId]['pendingSuggestedDifficulty']) ? (float)$sessions[$connectionId]['pendingSuggestedDifficulty'] : 0.0;
+        $honorPreference = !isset($config['vardiff']['honorSuggestDifficulty']) || !empty($config['vardiff']['honorSuggestDifficulty']);
+        if ($honorPreference && $pending > 0) {
+            $sessions[$connectionId]['difficulty'] = clampInitialDifficulty($pending);
+        } else {
+            $sessions[$connectionId]['difficulty'] = $config['poolTarget'];
+        }
+    }
 
     $sessions[$connectionId]['lastNotify'] = time();
 
-    return [
+    D('SESSION_SUBSCRIBE connection=' . $connectionId .
+        ' extranonce1=' . bin2hex($extranonce1) .
+        ' extranonce2Size=' . $config['extranonce2Size'] .
+        ' diff=' . $sessions[$connectionId]['difficulty'] .
+        ' authorized=' . (!empty($sessions[$connectionId]['authorized']) ? 'yes' : 'no'));
+
+    $responses = [
         json_encode([
             'id' => isset($request['id']) ? $request['id'] : null,
             'result' => [
@@ -497,9 +814,54 @@ function handleSubscribe($connectionId, $request)
             ],
             'error' => null,
         ]),
-        makeSetDifficulty($config['poolTarget']),
-        makeCurrentNotify($connectionId, true),
     ];
+
+    // [CC-Stratum-3-075-02]
+    // Single handshake notify: the first job is sent only when the connection
+    // is both subscribed and authorized. The job needs the worker name because
+    // the worker address becomes the coinbase reward script; a job built
+    // before authorize would pay the pool address instead of the miner.
+    return array_merge($responses, makeHandshakeCompletionResponses($connectionId));
+}
+
+function makeHandshakeCompletionResponses($connectionId)
+{
+    global $sessions;
+
+    if (empty($sessions[$connectionId]['subscribed']) || empty($sessions[$connectionId]['authorized'])) {
+        D('HANDSHAKE_WAIT connection=' . $connectionId .
+            ' subscribed=' . (!empty($sessions[$connectionId]['subscribed']) ? 'yes' : 'no') .
+            ' authorized=' . (!empty($sessions[$connectionId]['authorized']) ? 'yes' : 'no'));
+        return [];
+    }
+
+    // [CC-Stratum-3-083]
+    // Guard the one-time initial job. Some miners/proxies repeat subscribe or
+    // authorize, or send messages in unusual order. Once a valid first notify
+    // has been produced for this connection, further handshake-completion calls
+    // must not create another initial job.
+    if (!empty($sessions[$connectionId]['handshakeNotifySent'])) {
+        D('HANDSHAKE_NOTIFY_SKIPPED connection=' . $connectionId .
+            ' reason=already_sent' .
+            ' worker=' . (isset($sessions[$connectionId]['worker']) ? $sessions[$connectionId]['worker'] : '') .
+            ' diff=' . (isset($sessions[$connectionId]['difficulty']) ? $sessions[$connectionId]['difficulty'] : '?'));
+        return [];
+    }
+
+    D('HANDSHAKE_COMPLETE connection=' . $connectionId .
+        ' worker=' . (isset($sessions[$connectionId]['worker']) ? $sessions[$connectionId]['worker'] : '') .
+        ' diff=' . $sessions[$connectionId]['difficulty']);
+
+    $responses = [makeSetDifficulty($sessions[$connectionId]['difficulty'])];
+
+    $notify = makeCurrentNotify($connectionId, true);
+    if ($notify !== null) {
+        $responses[] = $notify;
+        $sessions[$connectionId]['handshakeNotifySent'] = true;
+        $sessions[$connectionId]['lastNotify'] = time();
+    }
+
+    return $responses;
 }
 
 function handleAuthorize($connectionId, $request)
@@ -508,19 +870,51 @@ function handleAuthorize($connectionId, $request)
 
     $params = isset($request['params']) ? $request['params'] : [];
     $worker = isset($params[0]) ? $params[0] : '';
+    $password = isset($params[1]) ? $params[1] : '';
 
     $sessions[$connectionId]['worker'] = $worker;
-    $sessions[$connectionId]['difficulty'] = getInitialDifficultyForWorker($worker);
+    $sessions[$connectionId]['authorized'] = true;
+    $identity = initWorkerIdentity($connectionId, $worker);
 
-    return [
+    // [CC-Stratum-3-075-02]
+    // Initial difficulty priority: password d=/diff= > suggested difficulty
+    // (possibly received before subscribe) > remembered (relieved) > base.
+    $honorPreference = !isset($config['vardiff']['honorSuggestDifficulty']) || !empty($config['vardiff']['honorSuggestDifficulty']);
+    $passwordDiff = parsePasswordDifficulty($password);
+    $pending = isset($sessions[$connectionId]['pendingSuggestedDifficulty']) ? (float)$sessions[$connectionId]['pendingSuggestedDifficulty'] : 0.0;
+
+    if ($honorPreference && $passwordDiff > 0) {
+        $chosen = clampInitialDifficulty($passwordDiff);
+        $reason = 'passwordDifficulty';
+    } elseif ($honorPreference && $pending > 0) {
+        $chosen = clampInitialDifficulty($pending);
+        $reason = 'suggestedDifficulty';
+    } else {
+        $chosen = getInitialDifficultyForWorker($worker, $identity);
+        $reason = 'workerDefault';
+    }
+
+    $sessions[$connectionId]['difficulty'] = $chosen;
+
+    D('SESSION_AUTHORIZE connection=' . $connectionId .
+        ' worker=' . $worker .
+        ' diff=' . $sessions[$connectionId]['difficulty'] .
+        ' reason=' . $reason .
+        ' passwordDiff=' . sprintf('%.8f', $passwordDiff) .
+        ' pendingSuggested=' . sprintf('%.8f', $pending));
+
+    $responses = [
         json_encode([
             'id' => isset($request['id']) ? $request['id'] : null,
             'result' => true,
             'error' => null,
         ]),
-        makeSetDifficulty($config['poolTarget']),
-        makeCurrentNotify($connectionId, true),
     ];
+
+    // [CC-Stratum-3-075-02]
+    // No unconditional notify here anymore. The single handshake notify is
+    // produced once subscribed+authorized both hold, whichever came last.
+    return array_merge($responses, makeHandshakeCompletionResponses($connectionId));
 }
 
 function handleGetTransactions($connectionId, $request)
@@ -553,10 +947,14 @@ function handleGetTransactions($connectionId, $request)
 
 function handleExtranonceSubscribe($connectionId, $request)
 {
+    // [CC-Stratum-3-075-01]
+    // This server never sends mining.set_extranonce (every TCP connection gets
+    // its own extranonce1 at subscribe), so answer false instead of falsely
+    // advertising the capability toward proxies that multiplex sessions.
     return [
         json_encode([
             'id' => isset($request['id']) ? $request['id'] : null,
-            'result' => true,
+            'result' => false,
             'error' => null,
         ]),
     ];
@@ -564,20 +962,143 @@ function handleExtranonceSubscribe($connectionId, $request)
 
 function handleSuggestDifficulty($connectionId, $request)
 {
-    global $sessions, $config;
+    global $sessions, $config, $workers;
 
-    if (isset($sessions[$connectionId])) {
-        $sessions[$connectionId]['difficulty'] = $config['poolTarget'];
+    // [CC-Stratum-3-075-02]
+    // Honor the miner-preferred difficulty (clamped) when configured. When the
+    // handshake is not complete yet (suggest_difficulty often arrives before
+    // mining.subscribe), only remember it as pendingSuggestedDifficulty; it is
+    // applied by subscribe/authorize once the session can receive work. When
+    // honorSuggestDifficulty=false the 3-075 ignore behavior applies: reply
+    // true, do not touch the session, do not send set_difficulty.
+    $honorPreference = !isset($config['vardiff']['honorSuggestDifficulty']) || !empty($config['vardiff']['honorSuggestDifficulty']);
+    $params = isset($request['params']) ? $request['params'] : [];
+    $requested = isset($params[0]) && is_numeric($params[0]) ? (float)$params[0] : 0.0;
+
+    $okResponse = json_encode([
+        'id' => isset($request['id']) ? $request['id'] : null,
+        'result' => true,
+        'error' => null,
+    ]);
+
+    if (!$honorPreference || $requested <= 0 || !isset($sessions[$connectionId])) {
+        D('SUGGEST_DIFFICULTY_IGNORED connection=' . $connectionId .
+            ' requested=' . sprintf('%.8f', $requested) .
+            ' honor=' . ($honorPreference ? 'yes' : 'no'));
+        return [$okResponse];
     }
 
-    return [
-        json_encode([
-            'id' => isset($request['id']) ? $request['id'] : null,
-            'result' => true,
-            'error' => null,
-        ]),
-        makeSetDifficulty($config['poolTarget']),
-    ];
+    $sessions[$connectionId]['pendingSuggestedDifficulty'] = $requested;
+
+    $handshakeComplete = !empty($sessions[$connectionId]['subscribed']) && !empty($sessions[$connectionId]['authorized']);
+
+    if (!$handshakeComplete) {
+        D('SUGGEST_DIFFICULTY_PENDING connection=' . $connectionId .
+            ' requested=' . sprintf('%.8f', $requested) .
+            ' subscribed=' . (!empty($sessions[$connectionId]['subscribed']) ? 'yes' : 'no') .
+            ' authorized=' . (!empty($sessions[$connectionId]['authorized']) ? 'yes' : 'no'));
+        return [$okResponse];
+    }
+
+    $chosen = clampInitialDifficulty($requested);
+    $current = isset($sessions[$connectionId]['difficulty']) ? (float)$sessions[$connectionId]['difficulty'] : 0.0;
+    $sessions[$connectionId]['difficulty'] = $chosen;
+    $sessions[$connectionId]['lastDifficultyChange'] = time();
+
+    // Remember the preference only when authorize has already cached a valid
+    // worker identity. No public-key/address validation happens in this path.
+    rememberWorkerDifficulty($connectionId, $chosen, time());
+
+    D('SUGGEST_DIFFICULTY_APPLIED connection=' . $connectionId .
+        ' requested=' . sprintf('%.8f', $requested) .
+        ' previous=' . sprintf('%.8f', $current) .
+        ' chosen=' . sprintf('%.8f', $chosen));
+
+    $responses = [$okResponse, makeSetDifficulty($chosen)];
+
+    // Send a fresh job so the new difficulty reliably applies (same rationale
+    // as the vardiff notify in updateVardiffOnSubmit()).
+    $notify = makeCurrentNotify($connectionId, false);
+    if ($notify !== null) {
+        $responses[] = $notify;
+    }
+
+    return $responses;
+}
+
+function parsePasswordDifficulty($password)
+{
+    // [CC-Stratum-3-075-01]
+    // Extract d=N or diff=N from an authorize password like "x;d=512",
+    // "d=64,strict" or "diff=0.5". Returns 0.0 when absent/invalid.
+    if (!is_string($password) || $password === '') {
+        return 0.0;
+    }
+
+    foreach (preg_split('/[;,\s]+/', $password) as $part) {
+        if (preg_match('/^(?:d|diff)=([0-9]*\.?[0-9]+)$/i', trim($part), $m)) {
+            $value = (float)$m[1];
+            return $value > 0 ? $value : 0.0;
+        }
+    }
+
+    return 0.0;
+}
+
+function clampDifficulty($difficulty)
+{
+    global $config, $template;
+
+    // [CC-Stratum-3-075-01]
+    // Shared clamping for vardiff, suggest_difficulty and password difficulty:
+    // bounded by vardiff min/max and the network-aware cap so a miner can
+    // never request a difficulty above the chain-protection limit.
+    $difficulty = (float)$difficulty;
+
+    $min = isset($config['vardiff']['minDifficulty']) ? (float)$config['vardiff']['minDifficulty'] : 0.0001;
+    $max = isset($config['vardiff']['maxDifficulty']) ? (float)$config['vardiff']['maxDifficulty'] : 1000000.0;
+
+    if ($difficulty < $min) {
+        $difficulty = $min;
+    }
+    if ($difficulty > $max) {
+        $difficulty = $max;
+    }
+
+    if (!empty($config['vardiff']['networkAware'])) {
+        $networkDifficulty = isset($template['networkDifficulty']) ? (float)$template['networkDifficulty'] : 0.0;
+        $fraction = isset($config['vardiff']['maxNetworkDifficultyFraction']) ? (float)$config['vardiff']['maxNetworkDifficultyFraction'] : 0.5;
+        $networkCap = $networkDifficulty * $fraction;
+        if ($networkCap > 0 && $difficulty > $networkCap) {
+            $difficulty = max($min, $networkCap);
+        }
+    }
+
+    return $difficulty;
+}
+
+function clampInitialDifficulty($difficulty)
+{
+    global $config, $template;
+
+    // [CC-Stratum-3-075-02]
+    // Stricter cap for the initial/preferred difficulty at handshake time.
+    // Runtime vardiff may climb to maxNetworkDifficultyFraction; a fresh
+    // session is capped at maxInitialNetworkDifficultyFraction so the miner
+    // produces early shares and the dialog is observable before vardiff
+    // takes over.
+    $difficulty = clampDifficulty($difficulty);
+
+    $fraction = isset($config['vardiff']['maxInitialNetworkDifficultyFraction']) ? (float)$config['vardiff']['maxInitialNetworkDifficultyFraction'] : 0.10;
+    $networkDifficulty = isset($template['networkDifficulty']) ? (float)$template['networkDifficulty'] : 0.0;
+    $min = isset($config['vardiff']['minDifficulty']) ? (float)$config['vardiff']['minDifficulty'] : 0.0001;
+
+    $initialCap = $networkDifficulty * $fraction;
+    if ($initialCap > 0 && $difficulty > $initialCap) {
+        $difficulty = max($min, $initialCap);
+    }
+
+    return $difficulty;
 }
 
 function handleClientGetVersion($connectionId, $request)
@@ -593,10 +1114,28 @@ function handleClientGetVersion($connectionId, $request)
 
 function handleMiningConfigure($connectionId, $request)
 {
+    // [CC-Stratum-3-075-01]
+    // Echo every requested extension (e.g. "version-rolling",
+    // "minimum-difficulty", "subscribe-extranonce") as false. Some firmware
+    // mis-handles an empty result object; an explicit per-extension refusal is
+    // the documented way to decline.
+    $params = isset($request['params']) ? $request['params'] : [];
+    $extensions = isset($params[0]) && is_array($params[0]) ? $params[0] : [];
+
+    $result = new stdClass();
+    foreach ($extensions as $extension) {
+        if (is_string($extension) && $extension !== '') {
+            $result->{$extension} = false;
+        }
+    }
+
+    D('MINING_CONFIGURE connection=' . $connectionId .
+        ' extensions=' . json_encode($extensions));
+
     return [
         json_encode([
             'id' => isset($request['id']) ? $request['id'] : null,
-            'result' => [],
+            'result' => $result,
             'error' => null,
         ]),
     ];
@@ -604,7 +1143,7 @@ function handleMiningConfigure($connectionId, $request)
 
 function handleSubmit($connectionId, $request)
 {
-    global $config, $sessions, $template;
+    global $config;
     $params = isset($request['params']) ? $request['params'] : [];
 
     if (count($params) < 5) {
@@ -617,12 +1156,21 @@ function handleSubmit($connectionId, $request)
     $ntime = $params[3];
     $nonce = $params[4];
 
-    $shareDifficulty = isset($sessions[$connectionId]['difficulty']) ? (float)$sessions[$connectionId]['difficulty'] : (float)$config['poolTarget'];
-    $submitStats = noteSubmitTiming($connectionId, $shareDifficulty);
+    initializeCorePrecheckLogs();
+    coreTraceLine(date('Y-m-d H:i:s') .
+        ' PRECHECK_ENTER connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' ntime=' . coreFormatValue($ntime) .
+        ' nonce=' . coreFormatValue($nonce));
 
     $difficultyResponses = updateVardiffOnSubmit($connectionId);
 
     if (!empty($config['vardiff']['testModeAcceptAllSubmits'])) {
+        coreTraceLine(date('Y-m-d H:i:s') .
+            ' PRECHECK_TESTMODE_SKIP connection=' . $connectionId .
+            ' worker=' . coreFormatValue($worker) .
+            ' job=' . coreFormatValue($jobId));
         return array_merge([
             json_encode([
                 'id' => isset($request['id']) ? $request['id'] : null,
@@ -635,6 +1183,12 @@ function handleSubmit($connectionId, $request)
     $result = validateSubmittedWork($connectionId, $worker, $jobId, $extranonce2, $ntime, $nonce);
 
     if (empty($result['valid'])) {
+        coreTraceLine(date('Y-m-d H:i:s') .
+            ' PRECHECK_VALIDATE_FAILED connection=' . $connectionId .
+            ' worker=' . coreFormatValue($worker) .
+            ' job=' . coreFormatValue($jobId) .
+            ' reason=' . coreFormatValue(isset($result['reason']) ? $result['reason'] : 'Invalid share'));
+        logCorePrecheckSkipped($connectionId, $worker, $jobId, isset($result['reason']) ? $result['reason'] : 'Invalid share', $ntime, $nonce);
         return [json_encode([
             'id' => isset($request['id']) ? $request['id'] : null,
             'result' => false,
@@ -642,34 +1196,47 @@ function handleSubmit($connectionId, $request)
         ])];
     }
 
+    coreTraceLine(date('Y-m-d H:i:s') .
+        ' PRECHECK_VALIDATED connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' blockBytes=' . (isset($result['blockHex']) ? (strlen($result['blockHex']) / 2) : 0) .
+        ' height=' . (isset($result['job']['height']) ? $result['job']['height'] : 0));
+
+    logHeaderEquivalence($connectionId, $worker, $jobId, $result, $ntime, $nonce);
+
+    initializeCorePrecheckLogs();
+    $corePrecheck = corePrecheckBlock($result, $connectionId, $worker, $jobId);
+
+    coreTraceLine(date('Y-m-d H:i:s') .
+        ' PRECHECK_SUBMITBLOCK_START connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId));
+
     $submit = submitBlock($result['blockHex']);
     $classification = classifySubmitBlockResult($submit);
 
-    if ($classification !== 'high-hash') {
-        D('SUBMITBLOCK connection=' . $connectionId .
-            ' job=' . $jobId .
-            ' classification=' . $classification .
-            ' coreResult=' . (isset($submit['result']) && $submit['result'] !== null ? $submit['result'] : 'null'));
-    }
+    coreTraceLine(date('Y-m-d H:i:s') .
+        ' PRECHECK_SUBMITBLOCK_DONE connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' submitblock=' . (isset($submit['result']) ? coreFormatValue($submit['result']) : 'null') .
+        ' classification=' . coreFormatValue($classification));
 
-    logMiningStats($connectionId, [
-        'worker' => $worker,
-        'jobId' => $jobId,
-        'height' => isset($result['height']) ? $result['height'] : (isset($template['height']) ? $template['height'] : 0),
-        'shareDifficulty' => $shareDifficulty,
-        'networkDifficulty' => isset($template['networkDifficulty']) ? (float)$template['networkDifficulty'] : 0,
-        'interval' => isset($submitStats['interval']) ? $submitStats['interval'] : 0,
-        'effectiveHashrate' => isset($submitStats['effectiveHashrate']) ? $submitStats['effectiveHashrate'] : 0,
-        'classification' => $classification,
-        'coreResult' => isset($submit['result']) && $submit['result'] !== null ? $submit['result'] : 'null',
-        'blockBytes' => isset($result['blockBytes']) ? $result['blockBytes'] : (isset($result['blockHex']) ? strlen($result['blockHex']) / 2 : 0),
-        'coinbaseHash' => isset($result['coinbaseHash']) ? $result['coinbaseHash'] : '',
-        'merkleRoot' => isset($result['merkleRoot']) ? $result['merkleRoot'] : '',
-        'prevhash' => isset($result['prevhash']) ? $result['prevhash'] : (isset($template['prevhash']) ? $template['prevhash'] : ''),
-        'prevhashRpc' => isset($result['prevhashRpc']) ? $result['prevhashRpc'] : (isset($template['rpcPrevhash']) ? $template['rpcPrevhash'] : ''),
-        'ntime' => $ntime,
-        'nonce' => $nonce,
-    ]);
+    logCorePrecheck($connectionId, $worker, $jobId, $result, $corePrecheck, $submit, $classification, $ntime, $nonce);
+
+    coreTraceLine(date('Y-m-d H:i:s') .
+        ' PRECHECK_LOG_DONE connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' classification=' . coreFormatValue($classification));
+
+    D('SUBMITBLOCK connection=' . $connectionId .
+        ' job=' . $jobId .
+        ' classification=' . $classification .
+        ' coreResult=' . (isset($submit['result']) && $submit['result'] !== null ? $submit['result'] : 'null'));
+
+    recordMiningStats($connectionId, $worker, $jobId, $result, $submit, $classification, $ntime, $nonce);
 
     if ($classification === 'accepted') {
         clearBanScore($connectionId);
@@ -706,181 +1273,6 @@ function handleSubmit($connectionId, $request)
     ])], $difficultyResponses);
 }
 
-
-
-function noteSubmitTiming($connectionId, $shareDifficulty)
-{
-    global $sessions;
-
-    $now = time();
-    $interval = 0;
-    $effectiveHashrate = 0;
-
-    if (isset($sessions[$connectionId])) {
-        if (!empty($sessions[$connectionId]['lastStatsSubmitTime'])) {
-            $interval = $now - $sessions[$connectionId]['lastStatsSubmitTime'];
-            if ($interval > 0 && $shareDifficulty > 0) {
-                $effectiveHashrate = ($shareDifficulty * 4294967296) / $interval;
-            }
-        }
-
-        $sessions[$connectionId]['lastStatsSubmitTime'] = $now;
-        $sessions[$connectionId]['lastStatsSubmitInterval'] = $interval;
-        $sessions[$connectionId]['lastStatsEffectiveHashrate'] = $effectiveHashrate;
-    }
-
-    return [
-        'interval' => $interval,
-        'effectiveHashrate' => $effectiveHashrate,
-    ];
-}
-
-function D2($what)
-{
-    if (!defined('DEBUG_2') || !DEBUG_2) {
-        return;
-    }
-
-    $extra = '';
-    if (($what != '.') && (substr($what, -1) != "\n")) {
-        $extra = "\n";
-    }
-
-    $dir = __DIR__ . '/logs';
-    if (!is_dir($dir)) {
-        @mkdir($dir, 0777, true);
-    }
-
-    file_put_contents($dir . '/mining_stats.log', $what . $extra, FILE_APPEND);
-}
-
-function logMiningStats($connectionId, $data)
-{
-    static $summary = [
-        'start' => 0,
-        'lastLog' => 0,
-        'total' => 0,
-        'high-hash' => 0,
-        'accepted' => 0,
-        'stale' => 0,
-        'duplicate' => 0,
-        'other' => 0,
-        'hashrateSum' => 0.0,
-        'hashrateCount' => 0,
-        'workDiffSum' => 0.0,
-        'expectedBlocksSum' => 0.0,
-        'lastNetDiff' => 0.0,
-        'lastShareDiff' => 0.0,
-    ];
-
-    $now = time();
-    if ($summary['start'] === 0) {
-        $summary['start'] = $now;
-        $summary['lastLog'] = $now;
-    }
-
-    $classification = isset($data['classification']) ? $data['classification'] : '';
-    $shareDiff = isset($data['shareDifficulty']) ? (float)$data['shareDifficulty'] : 0;
-    $netDiff = isset($data['networkDifficulty']) ? (float)$data['networkDifficulty'] : 0;
-    $interval = isset($data['interval']) ? (int)$data['interval'] : 0;
-    $hashrate = isset($data['effectiveHashrate']) ? (float)$data['effectiveHashrate'] : 0;
-
-    $summary['total']++;
-    if (!isset($summary[$classification])) {
-        $summary[$classification] = 0;
-    }
-    $summary[$classification]++;
-    // For VARDIFF, do not average per-submit hashrate estimates.
-    // A submit found under an older/lower job difficulty may be reported after
-    // the session difficulty has already changed. The robust accounting unit is
-    // share difficulty itself: each submit at diff D represents D * 2^32 hashes
-    // of expected work, and has block probability D / networkDifficulty.
-    if ($shareDiff > 0) {
-        $summary['workDiffSum'] += $shareDiff;
-    }
-    if ($netDiff > 0 && $shareDiff > 0) {
-        $summary['expectedBlocksSum'] += ($shareDiff / $netDiff);
-    }
-    if ($hashrate > 0) {
-        $summary['hashrateSum'] += $hashrate;
-        $summary['hashrateCount']++;
-    }
-    if ($netDiff > 0) {
-        $summary['lastNetDiff'] = $netDiff;
-    }
-    if ($shareDiff > 0) {
-        $summary['lastShareDiff'] = $shareDiff;
-    }
-
-    $chancePerSubmit = 0;
-    if ($netDiff > 0 && $shareDiff > 0) {
-        $chancePerSubmit = $shareDiff / $netDiff;
-    }
-
-    $expectedBlockSeconds = 0;
-    if ($netDiff > 0 && $hashrate > 0) {
-        $expectedBlockSeconds = ($netDiff * 4294967296) / $hashrate;
-    }
-
-    $line =
-        date('Y-m-d H:i:s') .
-        ' connection=' . $connectionId .
-        ' worker=' . (isset($data['worker']) ? $data['worker'] : '') .
-        ' job=' . (isset($data['jobId']) ? $data['jobId'] : '') .
-        ' height=' . (isset($data['height']) ? $data['height'] : 0) .
-        ' shareDiff=' . sprintf('%.8f', $shareDiff) .
-        ' netDiff=' . sprintf('%.8f', $netDiff) .
-        ' interval=' . $interval .
-        ' effHashrate=' . round($hashrate) .
-        ' effMHs=' . sprintf('%.6f', $hashrate / 1000000) .
-        ' chancePerSubmit=' . sprintf('%.10f', $chancePerSubmit) .
-        ' expectedBlockSeconds=' . round($expectedBlockSeconds) .
-        ' expectedBlockMinutes=' . sprintf('%.2f', $expectedBlockSeconds / 60) .
-        ' classification=' . $classification .
-        ' coreResult=' . (isset($data['coreResult']) ? $data['coreResult'] : '') .
-        ' blockBytes=' . (isset($data['blockBytes']) ? $data['blockBytes'] : 0) .
-        ' ntime=' . (isset($data['ntime']) ? $data['ntime'] : '') .
-        ' nonce=' . (isset($data['nonce']) ? $data['nonce'] : '') .
-        ' coinbaseHash=' . (isset($data['coinbaseHash']) ? $data['coinbaseHash'] : '') .
-        ' merkleRoot=' . (isset($data['merkleRoot']) ? $data['merkleRoot'] : '') .
-        ' prevhashStratum=' . (isset($data['prevhash']) ? $data['prevhash'] : '') .
-        ' prevhashRpc=' . (isset($data['prevhashRpc']) ? $data['prevhashRpc'] : '');
-
-    // Normal high-hash submits are only logged when explicitly requested.
-    if ($classification !== 'high-hash' || DEBUG_2_LOG_HIGH_HASH) {
-        D2('EVENT ' . $line);
-    }
-
-    $summarySeconds = defined('DEBUG_2_SUMMARY_SECONDS') ? (int)DEBUG_2_SUMMARY_SECONDS : 300;
-    if ($summarySeconds > 0 && ($now - $summary['lastLog']) >= $summarySeconds) {
-        $elapsed = max(1, $now - $summary['start']);
-        // VARDIFF-safe hashrate and probability estimate.
-        // Total expected hashes = sum(shareDiff) * 2^32.
-        // Expected blocks = sum(shareDiff / netDiff_at_submit).
-        $avgHashrate = ($summary['workDiffSum'] * 4294967296) / $elapsed;
-        $expectedBlocks = $summary['expectedBlocksSum'];
-        $chanceAtLeastOne = 1 - exp(-$expectedBlocks);
-
-        D2(
-            date('Y-m-d H:i:s') .
-            ' SUMMARY elapsed=' . $elapsed .
-            ' total=' . $summary['total'] .
-            ' highHash=' . (isset($summary['high-hash']) ? $summary['high-hash'] : 0) .
-            ' accepted=' . (isset($summary['accepted']) ? $summary['accepted'] : 0) .
-            ' stale=' . (isset($summary['stale']) ? $summary['stale'] : 0) .
-            ' duplicate=' . (isset($summary['duplicate']) ? $summary['duplicate'] : 0) .
-            ' other=' . (isset($summary['other']) ? $summary['other'] : 0) .
-            ' avgMHs=' . sprintf('%.6f', $avgHashrate / 1000000) .
-            ' workDiffSum=' . sprintf('%.8f', $summary['workDiffSum']) .
-            ' lastShareDiff=' . sprintf('%.8f', $summary['lastShareDiff']) .
-            ' lastNetDiff=' . sprintf('%.8f', $summary['lastNetDiff']) .
-            ' expectedBlocks=' . sprintf('%.6f', $expectedBlocks) .
-            ' chanceAtLeastOne=' . sprintf('%.4f', $chanceAtLeastOne)
-        );
-
-        $summary['lastLog'] = $now;
-    }
-}
 
 function addBanScore($connectionId, $points, $reason)
 {
@@ -936,25 +1328,56 @@ function isConnectionBanned($connectionId)
     return true;
 }
 
-function getInitialDifficultyForWorker($worker)
+function getInitialDifficultyForWorker($worker, $identity = null)
 {
     global $workers, $config;
 
+    // [CC-Stratum-3-091]
+    // The hot path must not repeatedly validate worker addresses. Authorize
+    // passes the cached workerIdentity created by initWorkerIdentity(). The
+    // fallback below is retained only for older internal callers.
+    if ($identity === null) {
+        $isValid = validPublicKey($worker);
+        $identity = [
+            'valid' => $isValid,
+            'publicKeyId' => $isValid ? $worker : '',
+            'workerName' => $worker,
+        ];
+    }
+
+    $publicKeyId = (!empty($identity['valid']) && !empty($identity['publicKeyId'])) ? $identity['publicKeyId'] : '';
+
     $base = isset($config['poolTarget']) ? $config['poolTarget'] : 1;
-
-    if (!validPublicKey($worker) || !isset($workers[$worker]['difficulty'])) {
-        return $base;
-    }
-
-    $remembered = $workers[$worker]['difficulty'];
     $reliefFactor = isset($config['vardiff']['reconnectReliefFactor']) ? $config['vardiff']['reconnectReliefFactor'] : 4;
-    $relieved = $remembered / $reliefFactor;
+    $isValidWorker = ($publicKeyId !== '');
+    $hasRemembered = ($isValidWorker && isset($workers[$publicKeyId]['difficulty']));
+    $remembered = $hasRemembered ? (float)$workers[$publicKeyId]['difficulty'] : 0.0;
+    $relieved = $hasRemembered ? ($remembered / $reliefFactor) : 0.0;
+    $chosen = $base;
+    $reason = 'base';
 
-    if ($relieved < $base) {
-        return $base;
+    if (!$isValidWorker) {
+        $reason = 'invalidWorker';
+    } elseif (!$hasRemembered) {
+        $reason = 'noRememberedDifficulty';
+    } elseif ($relieved < $base) {
+        $reason = 'relievedBelowBase';
+    } else {
+        $chosen = $relieved;
+        $reason = 'rememberedRelieved';
     }
 
-    return $relieved;
+    D('INITIAL_DIFF worker=' . $worker .
+        ' publicKeyId=' . ($publicKeyId !== '' ? $publicKeyId : '-') .
+        ' validPublicKey=' . ($isValidWorker ? 'yes' : 'no') .
+        ' remembered=' . sprintf('%.8f', $remembered) .
+        ' reliefFactor=' . sprintf('%.8f', $reliefFactor) .
+        ' relieved=' . sprintf('%.8f', $relieved) .
+        ' base=' . sprintf('%.8f', $base) .
+        ' chosen=' . sprintf('%.8f', $chosen) .
+        ' reason=' . $reason);
+
+    return $chosen;
 }
 
 function updateVardiffOnSubmit($connectionId)
@@ -970,16 +1393,28 @@ function updateVardiffOnSubmit($connectionId)
 
     $sessions[$connectionId]['shareCount']++;
 
+    $current = isset($sessions[$connectionId]['difficulty']) ? $sessions[$connectionId]['difficulty'] : $config['poolTarget'];
+    $new = $current;
+
+    // This is the difficulty that applied to the work just submitted.
+    // VARDIFF changes below only apply to the next job/notify.
+    $sessions[$connectionId]['lastSubmittedJobDifficulty'] = $current;
+    $sessions[$connectionId]['lastNextSessionDifficulty'] = $current;
+    $sessions[$connectionId]['lastVardiffInterval'] = null;
+    $sessions[$connectionId]['lastVardiffChanged'] = false;
+
     if (empty($sessions[$connectionId]['lastShareTime'])) {
         $sessions[$connectionId]['lastShareTime'] = $now;
+        D('VARDIFF_SAMPLE connection=' . $connectionId .
+            ' interval=first' .
+            ' submittedJobDiff=' . sprintf('%.8f', $current) .
+            ' nextSessionDiff=' . sprintf('%.8f', $new));
         return [];
     }
 
     $interval = $now - $sessions[$connectionId]['lastShareTime'];
     $sessions[$connectionId]['lastShareTime'] = $now;
-
-    $current = isset($sessions[$connectionId]['difficulty']) ? $sessions[$connectionId]['difficulty'] : $config['poolTarget'];
-    $new = $current;
+    $sessions[$connectionId]['lastVardiffInterval'] = $interval;
 
     if ($interval < $config['vardiff']['adjustUpAfter']) {
         $new = $current * $config['vardiff']['factor'];
@@ -1010,25 +1445,31 @@ function updateVardiffOnSubmit($connectionId)
         $new = $config['vardiff']['maxDifficulty'];
     }
 
+    $sessions[$connectionId]['lastNextSessionDifficulty'] = $new;
+    $sessions[$connectionId]['lastVardiffChanged'] = ($new != $current);
+
     if ($new != $current) {
         $sessions[$connectionId]['difficulty'] = $new;
 
-        $worker = isset($sessions[$connectionId]['worker']) ? $sessions[$connectionId]['worker'] : '';
-        if (validPublicKey($worker)) {
-            if (!isset($workers[$worker])) {
-                $workers[$worker] = [
-                    'aggregateCount' => 0,
-                    'sumSubsidy' => 0,
-                ];
-            }
-            $workers[$worker]['difficulty'] = $new;
-            $workers[$worker]['lastDifficultySeen'] = $now;
-        }
+        rememberWorkerDifficulty($connectionId, $new, $now);
         $sessions[$connectionId]['lastDifficultyChange'] = $now;
         // DEBUG POW
-        D('VARDIFF connection=' . $connectionId . ' interval=' . $interval . ' diff=' . $current . ' -> ' . $new . ' network=' . (isset($template['networkDifficulty']) ? $template['networkDifficulty'] : 0));
+        D('VARDIFF connection=' . $connectionId .
+            ' interval=' . $interval .
+            ' submittedJobDiff=' . sprintf('%.8f', $current) .
+            ' nextSessionDiff=' . sprintf('%.8f', $new) .
+            ' network=' . (isset($template['networkDifficulty']) ? $template['networkDifficulty'] : 0));
         $responses[] = makeSetDifficulty($new);
+        // Send a fresh notify so BFGMiner reliably applies the new difficulty.
+        // makeCurrentNotify() creates unique coinbase data per job, so this
+        // does not restart the same search space under a different job id.
         $responses[] = makeCurrentNotify($connectionId, false);
+    } else {
+        D('VARDIFF_SAMPLE connection=' . $connectionId .
+            ' interval=' . $interval .
+            ' submittedJobDiff=' . sprintf('%.8f', $current) .
+            ' nextSessionDiff=' . sprintf('%.8f', $new) .
+            ' network=' . (isset($template['networkDifficulty']) ? $template['networkDifficulty'] : 0));
     }
 
     return $responses;
@@ -1068,48 +1509,7 @@ function makeSetDifficulty($difficulty)
     ]);
 }
 
-function makeCurrentNotify($connectionId, $cleanJobs)
-{
-    global $template, $jobs, $stratum;
-
-    if (empty($template['jobId'])) {
-        return null;
-    }
-
-    $job = buildConnectionJob($connectionId);
-    if ($job === false) {
-        return null;
-    }
-
-    $job['jobId'] = dechex($stratum['nextJobId']);
-    $stratum['nextJobId']++;
-    $jobs[$job['jobId']] = $job;
-
-    D('JOB_PREVHASH connection=' . $connectionId .
-        ' job=' . $job['jobId'] .
-        ' height=' . (isset($job['height']) ? $job['height'] : 0) .
-        ' rpcPrev=' . (isset($job['rpcPrevhash']) ? $job['rpcPrevhash'] : '') .
-        ' stratumPrev=' . $job['prevhash']);
-
-    return json_encode([
-        'id' => null,
-        'method' => 'mining.notify',
-        'params' => [
-            $job['jobId'],
-            $job['prevhash'],
-            $job['coinb1'],
-            $job['coinb2'],
-            $job['merkleBranch'],
-            $job['version'],
-            $job['nbits'],
-            $job['ntime'],
-            $cleanJobs ? true : false,
-        ],
-    ]);
-}
-
-
-function buildConnectionJob($connectionId)
+function buildConnectionJob($connectionId, $jobId = '')
 {
     global $template, $sessions;
 
@@ -1119,12 +1519,17 @@ function buildConnectionJob($connectionId)
 
     $job = $template;
 
-    $worker = '';
-    if (isset($sessions[$connectionId]) && !empty($sessions[$connectionId]['worker'])) {
-        $worker = $sessions[$connectionId]['worker'];
+    if ($jobId !== '') {
+        $job['jobId'] = $jobId;
+        $job['coinbaseUniqueHex'] = bin2hex('job:' . $jobId);
+    } else {
+        $job['coinbaseUniqueHex'] = '';
     }
 
-    $rewardScriptPubKey = getRewardScriptPubKeyForWorker($worker);
+    $rewardScriptPubKey = getWorkerIdentityScriptPubKey($connectionId);
+    if ($rewardScriptPubKey === '') {
+        $rewardScriptPubKey = getRewardScriptPubKey();
+    }
     if ($rewardScriptPubKey === '' || $rewardScriptPubKey === false) {
         return false;
     }
@@ -1139,19 +1544,321 @@ function buildConnectionJob($connectionId)
 
     $job['connectionId'] = $connectionId;
     $job['worker'] = $worker;
+    $job['rpcPrev'] = isset($template['raw']['previousblockhash']) ? strtolower($template['raw']['previousblockhash']) : '';
+    $job['stratumPrev'] = isset($job['prevhash']) ? strtolower($job['prevhash']) : '';
 
     return $job;
+}
+
+function makeCurrentNotify($connectionId, $cleanJobs)
+{
+    global $template, $jobs, $stratum;
+
+    if (empty($template['jobId'])) {
+        return null;
+    }
+
+    $jobId = dechex($stratum['nextJobId']);
+    $stratum['nextJobId']++;
+
+    $job = buildConnectionJob($connectionId, $jobId);
+    if ($job === false) {
+        return null;
+    }
+
+    $job['jobId'] = $jobId;
+    $jobs[$job['jobId']] = $job;
+
+    // [CC-Stratum-3-075]
+    // $job['prevhash'] is the internal/full-byte-reversed prevhash used for Core
+    // submitblock reconstruction. Stratum notify expects word-reversed display
+    // format, equivalent to Python util.reverse_hash(previousblockhash).
+    $notifyPrevhash = reverseBytesInsideHex32Words($job['prevhash']);
+    if ($notifyPrevhash === '') {
+        D('NOTIFY_FAIL connection=' . $connectionId . ' reason=bad_notify_prevhash internalPrevhash=' . (isset($job['prevhash']) ? $job['prevhash'] : ''));
+        return null;
+    }
+
+    $session = isset($GLOBALS['sessions'][$connectionId]) ? $GLOBALS['sessions'][$connectionId] : [];
+    debugHeaderLine('NOTIFY', [
+        'connection' => $connectionId,
+        'job' => $job['jobId'],
+        'clean' => $cleanJobs ? 'true' : 'false',
+        'worker' => isset($job['worker']) ? $job['worker'] : '',
+        'extranonce1' => isset($session['extranonce1']) ? bin2hex($session['extranonce1']) : '',
+        'extranonce2Size' => isset($GLOBALS['config']['extranonce2Size']) ? $GLOBALS['config']['extranonce2Size'] : '',
+        'rpcPrev' => isset($job['rpcPrev']) ? $job['rpcPrev'] : '',
+        'internalPrevhash' => isset($job['prevhash']) ? $job['prevhash'] : '',
+        'notifyPrevhash' => $notifyPrevhash,
+        'version' => isset($job['version']) ? $job['version'] : '',
+        'nbits' => isset($job['nbits']) ? $job['nbits'] : '',
+        'ntime' => isset($job['ntime']) ? $job['ntime'] : '',
+        'coinb1' => isset($job['coinb1']) ? $job['coinb1'] : '',
+        'coinb2' => isset($job['coinb2']) ? $job['coinb2'] : '',
+        'merkleBranch' => isset($job['merkleBranch']) ? $job['merkleBranch'] : [],
+        'coinbaseUniqueHex' => isset($job['coinbaseUniqueHex']) ? $job['coinbaseUniqueHex'] : '',
+    ]);
+
+    return json_encode([
+        'id' => null,
+        'method' => 'mining.notify',
+        'params' => [
+            $job['jobId'],
+            $notifyPrevhash,
+            $job['coinb1'],
+            $job['coinb2'],
+            $job['merkleBranch'],
+            $job['version'],
+            $job['nbits'],
+            $job['ntime'],
+            $cleanJobs ? true : false,
+        ],
+    ]);
 }
 
 function sendCurrentNotify($sock, $connectionId, $cleanJobs)
 {
     $notify = makeCurrentNotify($connectionId, $cleanJobs);
     if ($notify === null) {
+        D('NOTIFY_FAIL connection=' . $connectionId . ' reason=makeCurrentNotify_null');
         return false;
     }
-    fwrite($sock, $notify . "\n");
-    fflush($sock);
+    $written = @fwrite($sock, $notify . "\n");
+    if ($written === false || $written === 0) {
+        D('NOTIFY_FAIL connection=' . $connectionId . ' reason=write_failed bytes=' . strlen($notify));
+        return false;
+    }
+    @fflush($sock);
     return true;
+}
+
+
+function logDirPath()
+{
+    $base = defined('ROOT') ? ROOT : (__DIR__ . DIRECTORY_SEPARATOR);
+    $dir = $base . 'logs';
+
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0777, true);
+    }
+
+    if (is_dir($dir) && is_writable($dir)) {
+        return $dir . DIRECTORY_SEPARATOR;
+    }
+
+    return $base;
+}
+
+function logFilePath($filename)
+{
+    return logDirPath() . $filename;
+}
+
+
+function miningStatsPath()
+{
+    return logFilePath('mining_stats.log');
+}
+
+function miningEventsPath()
+{
+    return logFilePath('mining_events.log');
+}
+
+function achievementsPath()
+{
+    return logFilePath('achievements.log');
+}
+
+function appendLogLine($path, $message)
+{
+    $message = timestampedLogLine($message);
+    $extra = '';
+    if (($message != '.') && (substr($message, -1) != "\n")) {
+        $extra = "\n";
+    }
+    file_put_contents($path, $message . $extra, FILE_APPEND);
+}
+
+function D2($message)
+{
+    if (!defined('DEBUG_2') || !DEBUG_2) {
+        return;
+    }
+
+    appendLogLine(miningStatsPath(), $message);
+}
+
+function DEvent($message)
+{
+    appendLogLine(miningEventsPath(), $message);
+}
+
+function DAchievement($message)
+{
+    appendLogLine(achievementsPath(), $message);
+}
+
+function recordMiningStats($connectionId, $worker, $jobId, $result, $submit, $classification, $ntime, $nonce)
+{
+    global $miningStats, $sessions;
+
+    if (!defined('DEBUG_2') || !DEBUG_2) {
+        return;
+    }
+
+    $now = time();
+
+    if (empty($miningStats['startTime'])) {
+        $miningStats['startTime'] = $now;
+        $miningStats['lastSummaryTime'] = $now;
+    }
+
+    $shareDiff = 0.0;
+    $nextSessionDiff = 0.0;
+    $vardiffInterval = 'unknown';
+
+    if (isset($sessions[$connectionId]['lastSubmittedJobDifficulty'])) {
+        $shareDiff = (float)$sessions[$connectionId]['lastSubmittedJobDifficulty'];
+    } elseif (isset($sessions[$connectionId]['difficulty'])) {
+        $shareDiff = (float)$sessions[$connectionId]['difficulty'];
+    }
+
+    if (isset($sessions[$connectionId]['lastNextSessionDifficulty'])) {
+        $nextSessionDiff = (float)$sessions[$connectionId]['lastNextSessionDifficulty'];
+    } elseif (isset($sessions[$connectionId]['difficulty'])) {
+        $nextSessionDiff = (float)$sessions[$connectionId]['difficulty'];
+    }
+
+    if (array_key_exists('lastVardiffInterval', $sessions[$connectionId])) {
+        $vardiffInterval = ($sessions[$connectionId]['lastVardiffInterval'] === null) ? 'first' : $sessions[$connectionId]['lastVardiffInterval'];
+    }
+
+    $netDiff = 0.0;
+    if (isset($result['job']['networkDifficulty'])) {
+        $netDiff = (float)$result['job']['networkDifficulty'];
+    } elseif (isset($GLOBALS['template']['networkDifficulty'])) {
+        $netDiff = (float)$GLOBALS['template']['networkDifficulty'];
+    }
+
+    $miningStats['total']++;
+
+    if ($classification === 'high-hash') {
+        $miningStats['highHash']++;
+    } elseif ($classification === 'accepted') {
+        $miningStats['accepted']++;
+    } elseif ($classification === 'stale') {
+        $miningStats['stale']++;
+    } elseif ($classification === 'duplicate') {
+        $miningStats['duplicate']++;
+    } else {
+        $miningStats['other']++;
+    }
+
+    if ($shareDiff > 0) {
+        $miningStats['workDiffSum'] += $shareDiff;
+    }
+
+    if ($shareDiff > 0 && $netDiff > 0) {
+        $miningStats['expectedBlocks'] += ($shareDiff / $netDiff);
+    }
+
+    $elapsed = max(1, $now - $miningStats['startTime']);
+    $avgHashrate = ($miningStats['workDiffSum'] * 4294967296) / $elapsed;
+    $avgMHs = $avgHashrate / 1000000;
+    $chance = 1 - exp(-1 * $miningStats['expectedBlocks']);
+
+    if ($classification !== 'high-hash') {
+        $coreResult = (isset($submit['result']) && $submit['result'] !== null) ? $submit['result'] : 'null';
+        $blockBytes = isset($result['blockHex']) ? (strlen($result['blockHex']) / 2) : 0;
+        $height = isset($result['job']['height']) ? $result['job']['height'] : 0;
+        $coinbaseHash = isset($result['coinbaseHash']) ? $result['coinbaseHash'] : '';
+        $merkleRoot = isset($result['merkleRoot']) ? $result['merkleRoot'] : '';
+        $prevhashStratum = isset($result['job']['prevhash']) ? $result['job']['prevhash'] : '';
+        $prevhashRpc = isset($result['job']['rpcPrev']) ? $result['job']['rpcPrev'] : '';
+
+        $eventLine = 'EVENT ' . date('Y-m-d H:i:s', $now) .
+            ' connection=' . $connectionId .
+            ' worker=' . $worker .
+            ' job=' . $jobId .
+            ' height=' . $height .
+            ' submittedJobDiff=' . sprintf('%.8f', $shareDiff) .
+            ' nextSessionDiff=' . sprintf('%.8f', $nextSessionDiff) .
+            ' vardiffInterval=' . $vardiffInterval .
+            ' netDiff=' . sprintf('%.8f', $netDiff) .
+            ' classification=' . $classification .
+            ' coreResult=' . $coreResult .
+            ' blockBytes=' . $blockBytes .
+            ' ntime=' . $ntime .
+            ' nonce=' . $nonce .
+            ' coinbaseHash=' . $coinbaseHash .
+            ' merkleRoot=' . $merkleRoot .
+            ' prevhashStratum=' . $prevhashStratum .
+            ' prevhashRpc=' . $prevhashRpc;
+
+        DEvent($eventLine);
+
+        if ($classification === 'accepted') {
+            DAchievement('ACHIEVEMENT ' . date('Y-m-d H:i:s', $now) .
+                ' block=' . $height .
+                ' finder=' . $worker .
+                ' difficulty=' . sprintf('%.8f', $netDiff) .
+                ' submittedJobDiff=' . sprintf('%.8f', $shareDiff) .
+                ' job=' . $jobId .
+                ' ntime=' . $ntime .
+                ' nonce=' . $nonce .
+                ' blockBytes=' . $blockBytes);
+        }
+    }
+
+    $summarySeconds = defined('DEBUG_2_SUMMARY_SECONDS') ? DEBUG_2_SUMMARY_SECONDS : 300;
+    if (($now - $miningStats['lastSummaryTime']) >= $summarySeconds) {
+        $intervalElapsed = max(1, $now - $miningStats['lastSummaryTime']);
+        $intervalSubmits = $miningStats['total'] - (isset($miningStats['lastSummaryTotal']) ? $miningStats['lastSummaryTotal'] : 0);
+        $intervalAccepted = $miningStats['accepted'] - (isset($miningStats['lastSummaryAccepted']) ? $miningStats['lastSummaryAccepted'] : 0);
+        $intervalHighHash = $miningStats['highHash'] - (isset($miningStats['lastSummaryHighHash']) ? $miningStats['lastSummaryHighHash'] : 0);
+        $intervalWorkDiff = $miningStats['workDiffSum'] - (isset($miningStats['lastSummaryWorkDiffSum']) ? $miningStats['lastSummaryWorkDiffSum'] : 0.0);
+        $intervalEstimatedHashrate = ($intervalWorkDiff > 0) ? (($intervalWorkDiff * 4294967296) / $intervalElapsed) : 0.0;
+        $intervalEstimatedMHs = $intervalEstimatedHashrate / 1000000;
+        $intervalAvgSubmitTime = ($intervalSubmits > 0) ? ($intervalElapsed / $intervalSubmits) : 0.0;
+        $activeWorkers = countActiveWorkers();
+
+        D2(date('Y-m-d H:i:s', $now) .
+            ' SUMMARY' .
+            ' intervalElapsed=' . $intervalElapsed .
+            ' intervalSubmits=' . $intervalSubmits .
+            ' intervalAccepted=' . $intervalAccepted .
+            ' intervalHighHash=' . $intervalHighHash .
+            ' intervalWorkDiff=' . sprintf('%.8f', $intervalWorkDiff) .
+            ' intervalEstimatedMHs=' . sprintf('%.6f', $intervalEstimatedMHs) .
+            ' intervalAvgSubmitTime=' . sprintf('%.2f', $intervalAvgSubmitTime) .
+            ' activeWorkers=' . $activeWorkers);
+
+        $miningStats['lastSummaryTime'] = $now;
+        $miningStats['lastSummaryTotal'] = $miningStats['total'];
+        $miningStats['lastSummaryHighHash'] = $miningStats['highHash'];
+        $miningStats['lastSummaryAccepted'] = $miningStats['accepted'];
+        $miningStats['lastSummaryWorkDiffSum'] = $miningStats['workDiffSum'];
+    }
+}
+
+
+function countActiveWorkers()
+{
+    global $sessions;
+
+    $workers = [];
+    foreach ($sessions as $session) {
+        if (empty($session['subscribed']) || empty($session['authorized'])) {
+            continue;
+        }
+        if (empty($session['worker'])) {
+            continue;
+        }
+        $workers[$session['worker']] = true;
+    }
+
+    return count($workers);
 }
 
 function E($id, $code, $message)
@@ -1163,29 +1870,69 @@ function E($id, $code, $message)
     ]);
 }
 
+
+function timestampedLogLine($message)
+{
+    // [CC-Stratum-3-091]
+    // Keep existing mining-style timestamps intact, but ensure every new log
+    // line emitted through the common helpers has a timestamp prefix.
+    if (preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\b/', $message)) {
+        return $message;
+    }
+    return date('Y-m-d H:i:s') . ' ' . $message;
+}
+
 function L($what)
 {
+    $what = timestampedLogLine($what);
     $extra = '';
-    if (($what != '.') && (substr($what, -1) != "
-")) {
-        $extra = "
-";
+    if (($what != '.') && (substr($what, -1) != "\n")) {
+        $extra = "\n";
     }
-    file_put_contents(ROOT . 'stratum.log', $what . $extra, FILE_APPEND);
+    file_put_contents(logFilePath('stratum.log'), $what . $extra, FILE_APPEND);
     echo $what . $extra;
 }
 
 function D($what)
 {
-    $extra = '';
-    if (($what != '.') && (substr($what, -1) != "
-")) {
-        $extra = "
-";
+    if (defined('DEBUG_STRATUM_DEBUG') && !DEBUG_STRATUM_DEBUG) {
+        return;
     }
-    file_put_contents(ROOT . 'stratumDebug.log', $what . $extra, FILE_APPEND);
+
+    $what = timestampedLogLine($what);
+    $extra = '';
+    if (($what != '.') && (substr($what, -1) != "\n")) {
+        $extra = "\n";
+    }
+    file_put_contents(logFilePath('stratumDebug.log'), $what . $extra, FILE_APPEND);
     echo $what . $extra;
 }
+
+if (!function_exists('debugHeaderLine')) {
+function debugHeaderLine($label, array $data)
+{
+    if (!defined('DEBUG_HEADER') || !DEBUG_HEADER) {
+        return;
+    }
+
+    $parts = [];
+
+    foreach ($data as $key => $value) {
+        if (is_array($value)) {
+            $value = json_encode($value);
+        } elseif (is_bool($value)) {
+            $value = $value ? 'true' : 'false';
+        } elseif ($value === null) {
+            $value = 'null';
+        }
+
+        $parts[] = $key . '=' . $value;
+    }
+
+    D('HEADER_' . $label . ' ' . implode(' ', $parts));
+}
+}
+
 
 /* =========================
    placeholders to complete
@@ -1193,6 +1940,10 @@ function D($what)
 
 function startupChecks()
 {
+    L('STARTUP version=' . (defined('CC_STRATUM_VERSION') ? CC_STRATUM_VERSION : 'unknown') .
+        ' pid=' . (function_exists('getmypid') ? getmypid() : 'unknown') .
+        ' summary=' . (defined('CC_STRATUM_VERSION_SUMMARY') ? CC_STRATUM_VERSION_SUMMARY : ''));
+
     $info = daemonRpc('getblockchaininfo', []);
 
     if (!$info || empty($info['blocks']) || empty($info['headers'])) {
@@ -1211,29 +1962,8 @@ function startupChecks()
     }
 
     L('Daemon synchronized at height ' . $info['blocks']);
+    initializeCorePrecheckLogs();
 }
-
-function auditTemplatePrevhash($gbt, $source)
-{
-    if (!is_array($gbt) || empty($gbt['previousblockhash'])) {
-        D('TEMPLATE_AUDIT source=' . $source . ' missing previousblockhash');
-        return;
-    }
-
-    $rpcPrev = strtolower($gbt['previousblockhash']);
-    $stratumPrev = swapEndian($rpcPrev);
-    $height = isset($gbt['height']) ? $gbt['height'] : '?';
-
-    $block = daemonRpc('getblock', [$rpcPrev]);
-    $exists = is_array($block) || is_string($block);
-
-    D('TEMPLATE_AUDIT source=' . $source .
-        ' height=' . $height .
-        ' rpcPrev=' . $rpcPrev .
-        ' stratumPrev=' . $stratumPrev .
-        ' exists=' . ($exists ? 'yes' : 'no'));
-}
-
 function refreshTemplate()
 {
     $gbt = daemonRpc('getblocktemplate', []);
@@ -1246,8 +1976,6 @@ function refreshTemplate()
         L('Invalid block template');
         return false;
     }
-
-    auditTemplatePrevhash($gbt, 'refreshTemplate');
 
     return refreshTemplateFromGbt($gbt);
 }
@@ -1262,7 +1990,6 @@ function refreshTemplateFromGbt($gbt)
     $template = [
         'jobId' => $jobId,
         'prevhash' => swapEndian($gbt['previousblockhash']),
-        'rpcPrevhash' => strtolower($gbt['previousblockhash']),
         'coinb1' => '',
         'coinb2' => '',
         'merkleBranch' => [],
@@ -1283,14 +2010,22 @@ function refreshTemplateFromGbt($gbt)
     $jobs[$jobId] = $template;
 
     L('New block template height=' . $template['height'] . ' job=' . $jobId);
-    D('TEMPLATE_STORED job=' . $jobId .
-        ' height=' . $template['height'] .
-        ' rpcPrev=' . (isset($template['rpcPrevhash']) ? $template['rpcPrevhash'] : '') .
-        ' stratumPrev=' . $template['prevhash']);
 
     return true;
 }
 function daemonRpc($method, $params)
+{
+    $rpc = daemonRpcDetailed($method, $params);
+
+    if (empty($rpc['ok'])) {
+        L('RPC method failed: ' . $method . ' error=' . coreFormatValue(isset($rpc['error']) ? $rpc['error'] : 'unknown'));
+        return null;
+    }
+
+    return array_key_exists('result', $rpc) ? $rpc['result'] : null;
+}
+
+function daemonRpcDetailed($method, $params)
 {
     global $config;
 
@@ -1314,9 +2049,15 @@ function daemonRpc($method, $params)
     $response = curl_exec($ch);
 
     if ($response === false) {
-        L('RPC error: ' . curl_error($ch));
+        $error = curl_error($ch);
+        L('RPC error: ' . $error);
         curl_close($ch);
-        return null;
+        return [
+            'ok' => false,
+            'result' => null,
+            'error' => $error,
+            'raw' => null,
+        ];
     }
 
     curl_close($ch);
@@ -1324,15 +2065,29 @@ function daemonRpc($method, $params)
     $decoded = json_decode($response, true);
 
     if (!is_array($decoded)) {
-        return null;
+        return [
+            'ok' => false,
+            'result' => null,
+            'error' => 'invalid_json_response',
+            'raw' => $response,
+        ];
     }
 
     if (!empty($decoded['error'])) {
-        L('RPC method failed: ' . $method);
-        return null;
+        return [
+            'ok' => false,
+            'result' => isset($decoded['result']) ? $decoded['result'] : null,
+            'error' => $decoded['error'],
+            'raw' => $decoded,
+        ];
     }
 
-    return isset($decoded['result']) ? $decoded['result'] : null;
+    return [
+        'ok' => true,
+        'result' => array_key_exists('result', $decoded) ? $decoded['result'] : null,
+        'error' => null,
+        'raw' => $decoded,
+    ];
 }
 function validateSubmittedWork($connectionId, $worker, $jobId, $extranonce2, $ntime, $nonce)
 {
@@ -1364,16 +2119,45 @@ function validateSubmittedWork($connectionId, $worker, $jobId, $extranonce2, $nt
 
     D('MERKLEROOT connection=' . $connectionId . ' root=' . $merkleRoot . ' branchCount=' . count($check['job']['merkleBranch']));
 
-    $headerHex = buildBlockHeaderHex($check['job'], $merkleRoot, $ntime, $nonce);
+    $miningHeaderHex = buildMiningHeaderHex($check['job'], $merkleRoot, $ntime, $nonce);
+    $submitHeaderHex = buildSubmitHeaderHex($check['job'], $merkleRoot, $ntime, $nonce);
 
-    if ($headerHex === false) {
-        return ['valid' => false, 'reason' => 'blockHeaderFailed'];
+    if ($miningHeaderHex === false) {
+        return ['valid' => false, 'reason' => 'miningHeaderFailed'];
     }
 
-    D('HEADER connection=' . $connectionId . ' bytes=' . (strlen($headerHex) / 2) . ' version=' . $check['job']['version'] . ' nbits=' . $check['job']['nbits'] . ' ntime=' . $ntime . ' nonce=' . $nonce);
-    D('HEADERHEX ' . $headerHex);
+    if ($submitHeaderHex === false) {
+        return ['valid' => false, 'reason' => 'submitHeaderFailed'];
+    }
 
-    $blockHex = buildBlockHex($check['job'], $headerHex, $coinbaseHex);
+    D('MINING_HEADER connection=' . $connectionId . ' bytes=' . (strlen($miningHeaderHex) / 2) . ' version=' . $check['job']['version'] . ' nbits=' . $check['job']['nbits'] . ' ntime=' . $ntime . ' nonce=' . $nonce);
+    D('MINING_HEADERHEX ' . $miningHeaderHex);
+    D('SUBMIT_HEADER connection=' . $connectionId . ' bytes=' . (strlen($submitHeaderHex) / 2) . ' version=' . $check['job']['version'] . ' nbits=' . $check['job']['nbits'] . ' ntime=' . $ntime . ' nonce=' . $nonce);
+    D('SUBMIT_HEADERHEX ' . $submitHeaderHex);
+
+    $session = isset($GLOBALS['sessions'][$connectionId]) ? $GLOBALS['sessions'][$connectionId] : [];
+    debugHeaderLine('SUBMIT_PREBLOCK', [
+        'connection' => $connectionId,
+        'worker' => $worker,
+        'job' => $jobId,
+        'jobWorker' => isset($check['job']['worker']) ? $check['job']['worker'] : '',
+        'extranonce1' => isset($session['extranonce1']) ? bin2hex($session['extranonce1']) : '',
+        'extranonce2' => $extranonce2,
+        'ntime' => $ntime,
+        'nonce' => $nonce,
+        'rpcPrev' => isset($check['job']['rpcPrev']) ? $check['job']['rpcPrev'] : '',
+        'stratumPrev' => isset($check['job']['prevhash']) ? $check['job']['prevhash'] : '',
+        'version' => isset($check['job']['version']) ? $check['job']['version'] : '',
+        'nbits' => isset($check['job']['nbits']) ? $check['job']['nbits'] : '',
+        'coinb1' => isset($check['job']['coinb1']) ? $check['job']['coinb1'] : '',
+        'coinb2' => isset($check['job']['coinb2']) ? $check['job']['coinb2'] : '',
+        'coinbaseHash' => $coinbaseHash,
+        'merkleRoot' => $merkleRoot,
+        'miningHeaderHex' => $miningHeaderHex,
+        'submitHeaderHex' => $submitHeaderHex,
+    ]);
+
+    $blockHex = buildBlockHex($check['job'], $merkleRoot, $ntime, $nonce, $coinbaseHex);
 
     if ($blockHex === false) {
         return ['valid' => false, 'reason' => 'blockRebuildFailed'];
@@ -1381,17 +2165,23 @@ function validateSubmittedWork($connectionId, $worker, $jobId, $extranonce2, $nt
 
     D('BLOCKHEX connection=' . $connectionId . ' bytes=' . (strlen($blockHex) / 2) . ' txs=' . getBlockTransactionCount($check['job']));
 
+    debugHeaderLine('SUBMIT_BLOCK', [
+        'connection' => $connectionId,
+        'job' => $jobId,
+        'blockBytes' => strlen($blockHex) / 2,
+        'blockHexPrefix' => substr($blockHex, 0, 240),
+    ]);
+
     return [
         'valid' => true,
         'job' => $check['job'],
         'coinbaseHex' => $coinbaseHex,
         'coinbaseHash' => $coinbaseHash,
         'merkleRoot' => $merkleRoot,
-        'headerHex' => $headerHex,
+        'miningHeaderHex' => $miningHeaderHex,
+        'submitHeaderHex' => $submitHeaderHex,
+        'headerHex' => $submitHeaderHex,
         'blockHex' => $blockHex,
-        'height' => isset($check['job']['height']) ? $check['job']['height'] : 0,
-        'prevhash' => isset($check['job']['prevhash']) ? $check['job']['prevhash'] : '',
-        'prevhashRpc' => isset($check['job']['rpcPrevhash']) ? $check['job']['rpcPrevhash'] : '',
         'subsidy' => isset($check['job']['coinbaseValue']) ? $check['job']['coinbaseValue'] : 0,
     ];
 }
@@ -1478,13 +2268,376 @@ function checkSubmitParams($connectionId, $worker, $jobId, $extranonce2, $ntime,
     ];
 }
 
-function buildBlockHeaderHex($job, $merkleRoot, $ntime, $nonce)
+
+function localPowDebug($connectionId, $worker, $jobId, $job, $headerHex, $ntime, $nonce)
 {
+    global $sessions;
+
+    $empty = [
+        'enabled' => false,
+        'hashInternal' => '',
+        'hashDisplay' => '',
+        'networkTarget' => '',
+        'meetsNetworkTarget' => false,
+        'achievedDiffApprox' => 0.0,
+        'assignedDiff' => 0.0,
+    ];
+
+    if (!defined('DEBUG_LOCAL_POW') || !DEBUG_LOCAL_POW) {
+        return $empty;
+    }
+
+    if (!isHexString($headerHex) || strlen($headerHex) != 160) {
+        D2('LOCAL_POW_ERROR connection=' . $connectionId . ' job=' . $jobId . ' reason=badHeaderHex');
+        return $empty;
+    }
+
+    $hashInternal = scrypt1024_1_1_256Hex($headerHex);
+    if ($hashInternal === false) {
+        D2('LOCAL_POW_ERROR connection=' . $connectionId . ' job=' . $jobId . ' reason=scryptFailed');
+        return $empty;
+    }
+
+    // Core/debug logs and BFGMiner print hashes in display byte order,
+    // but the exact display convention is easy to get wrong. During debugging
+    // we log multiple byte-order interpretations and their computed difficulties.
+    $hashDisplay = swapEndian($hashInternal);
+    $networkTarget = isset($job['nbits']) ? compactBitsToTargetHex($job['nbits']) : '';
+
+    $assignedDiff = 0.0;
+    if (isset($sessions[$connectionId]['difficulty'])) {
+        $assignedDiff = (float)$sessions[$connectionId]['difficulty'];
+    }
+    $assignedTarget = difficultyToTargetHexApprox($assignedDiff);
+
+    $meetsNetwork = ($networkTarget !== '') ? hashMeetsTarget($hashDisplay, $networkTarget) : false;
+    $meetsAssigned = ($assignedTarget !== '') ? hashMeetsTarget($hashDisplay, $assignedTarget) : false;
+    $achievedDiff = estimateDifficultyFromDisplayHash($hashDisplay);
+    $diffVariants = localPowDifficultyVariants($hashInternal);
+
+    $variantParts = [];
+    foreach ($diffVariants as $name => $variant) {
+        $variantHash = $variant['hash'];
+        $variantParts[] =
+            $name . 'Hash=' . $variantHash .
+            ' ' . $name . 'Diff=' . formatDebugFloat($variant['diff']) .
+            ' ' . $name . 'MeetsAssigned=' . (($assignedTarget !== '' && hashMeetsTarget($variantHash, $assignedTarget)) ? 'yes' : 'no') .
+            ' ' . $name . 'MeetsNetwork=' . (($networkTarget !== '' && hashMeetsTarget($variantHash, $networkTarget)) ? 'yes' : 'no');
+    }
+
+    D2('LOCAL_POW ' . date('Y-m-d H:i:s') .
+        ' connection=' . $connectionId .
+        ' worker=' . $worker .
+        ' job=' . $jobId .
+        ' height=' . (isset($job['height']) ? $job['height'] : 0) .
+        ' assignedDiff=' . formatDebugFloat($assignedDiff) .
+        ' assignedTarget=' . $assignedTarget .
+        ' achievedDiffApprox=' . formatDebugFloat($achievedDiff) .
+        ' nbits=' . (isset($job['nbits']) ? $job['nbits'] : '') .
+        ' networkTarget=' . $networkTarget .
+        ' displayMeetsAssigned=' . ($meetsAssigned ? 'yes' : 'no') .
+        ' displayMeetsNetwork=' . ($meetsNetwork ? 'yes' : 'no') .
+        ' ' . implode(' ', $variantParts) .
+        ' ntime=' . $ntime .
+        ' nonce=' . $nonce .
+        ' headerHex=' . $headerHex);
+
+    return [
+        'enabled' => true,
+        'hashInternal' => $hashInternal,
+        'hashDisplay' => $hashDisplay,
+        'networkTarget' => $networkTarget,
+        'meetsNetworkTarget' => $meetsNetwork,
+        'achievedDiffApprox' => $achievedDiff,
+        'assignedDiff' => $assignedDiff,
+        'difficultyVariants' => $diffVariants,
+    ];
+}
+
+function scrypt1024_1_1_256Hex($headerHex)
+{
+    if (!isHexString($headerHex) || strlen($headerHex) != 160) {
+        return false;
+    }
+
+    $data = hex2bin(strtolower($headerHex));
+    if ($data === false) {
+        return false;
+    }
+
+    // Litecoin-style PoW: scrypt(password=header, salt=header, N=1024, r=1, p=1, dkLen=32).
+    $b = hash_pbkdf2('sha256', $data, $data, 1, 128, true);
+    $b = scryptSmix1024r1($b);
+    return bin2hex(hash_pbkdf2('sha256', $data, $b, 1, 32, true));
+}
+
+function scryptU32($value)
+{
+    return $value & 0xffffffff;
+}
+
+function scryptRol32($value, $shift)
+{
+    $value = $value & 0xffffffff;
+    return (($value << $shift) | ($value >> (32 - $shift))) & 0xffffffff;
+}
+
+function scryptSalsa208(array $block)
+{
+    $x = $block;
+    $original = $block;
+
+    for ($i = 0; $i < 8; $i += 2) {
+        $x[4]  = scryptU32($x[4]  ^ scryptRol32(scryptU32($x[0]  + $x[12]), 7));
+        $x[8]  = scryptU32($x[8]  ^ scryptRol32(scryptU32($x[4]  + $x[0]), 9));
+        $x[12] = scryptU32($x[12] ^ scryptRol32(scryptU32($x[8]  + $x[4]), 13));
+        $x[0]  = scryptU32($x[0]  ^ scryptRol32(scryptU32($x[12] + $x[8]), 18));
+
+        $x[9]  = scryptU32($x[9]  ^ scryptRol32(scryptU32($x[5]  + $x[1]), 7));
+        $x[13] = scryptU32($x[13] ^ scryptRol32(scryptU32($x[9]  + $x[5]), 9));
+        $x[1]  = scryptU32($x[1]  ^ scryptRol32(scryptU32($x[13] + $x[9]), 13));
+        $x[5]  = scryptU32($x[5]  ^ scryptRol32(scryptU32($x[1]  + $x[13]), 18));
+
+        $x[14] = scryptU32($x[14] ^ scryptRol32(scryptU32($x[10] + $x[6]), 7));
+        $x[2]  = scryptU32($x[2]  ^ scryptRol32(scryptU32($x[14] + $x[10]), 9));
+        $x[6]  = scryptU32($x[6]  ^ scryptRol32(scryptU32($x[2]  + $x[14]), 13));
+        $x[10] = scryptU32($x[10] ^ scryptRol32(scryptU32($x[6]  + $x[2]), 18));
+
+        $x[3]  = scryptU32($x[3]  ^ scryptRol32(scryptU32($x[15] + $x[11]), 7));
+        $x[7]  = scryptU32($x[7]  ^ scryptRol32(scryptU32($x[3]  + $x[15]), 9));
+        $x[11] = scryptU32($x[11] ^ scryptRol32(scryptU32($x[7]  + $x[3]), 13));
+        $x[15] = scryptU32($x[15] ^ scryptRol32(scryptU32($x[11] + $x[7]), 18));
+
+        $x[1]  = scryptU32($x[1]  ^ scryptRol32(scryptU32($x[0]  + $x[3]), 7));
+        $x[2]  = scryptU32($x[2]  ^ scryptRol32(scryptU32($x[1]  + $x[0]), 9));
+        $x[3]  = scryptU32($x[3]  ^ scryptRol32(scryptU32($x[2]  + $x[1]), 13));
+        $x[0]  = scryptU32($x[0]  ^ scryptRol32(scryptU32($x[3]  + $x[2]), 18));
+
+        $x[6]  = scryptU32($x[6]  ^ scryptRol32(scryptU32($x[5]  + $x[4]), 7));
+        $x[7]  = scryptU32($x[7]  ^ scryptRol32(scryptU32($x[6]  + $x[5]), 9));
+        $x[4]  = scryptU32($x[4]  ^ scryptRol32(scryptU32($x[7]  + $x[6]), 13));
+        $x[5]  = scryptU32($x[5]  ^ scryptRol32(scryptU32($x[4]  + $x[7]), 18));
+
+        $x[11] = scryptU32($x[11] ^ scryptRol32(scryptU32($x[10] + $x[9]), 7));
+        $x[8]  = scryptU32($x[8]  ^ scryptRol32(scryptU32($x[11] + $x[10]), 9));
+        $x[9]  = scryptU32($x[9]  ^ scryptRol32(scryptU32($x[8]  + $x[11]), 13));
+        $x[10] = scryptU32($x[10] ^ scryptRol32(scryptU32($x[9]  + $x[8]), 18));
+
+        $x[12] = scryptU32($x[12] ^ scryptRol32(scryptU32($x[15] + $x[14]), 7));
+        $x[13] = scryptU32($x[13] ^ scryptRol32(scryptU32($x[12] + $x[15]), 9));
+        $x[14] = scryptU32($x[14] ^ scryptRol32(scryptU32($x[13] + $x[12]), 13));
+        $x[15] = scryptU32($x[15] ^ scryptRol32(scryptU32($x[14] + $x[13]), 18));
+    }
+
+    for ($i = 0; $i < 16; $i++) {
+        $x[$i] = scryptU32($x[$i] + $original[$i]);
+    }
+
+    return $x;
+}
+
+function scryptBlockMixSalsa8(array $b)
+{
+    $x = array_slice($b, 16, 16);
+    $y = [];
+
+    for ($i = 0; $i < 2; $i++) {
+        for ($k = 0; $k < 16; $k++) {
+            $x[$k] = scryptU32($x[$k] ^ $b[$i * 16 + $k]);
+        }
+        $x = scryptSalsa208($x);
+        $y[$i] = $x;
+    }
+
+    return array_merge($y[0], $y[1]);
+}
+
+function scryptSmix1024r1($bytes)
+{
+    $unpacked = unpack('V*', $bytes);
+    $x = array_values($unpacked);
+    $v = [];
+    $n = 1024;
+
+    for ($i = 0; $i < $n; $i++) {
+        $v[$i] = $x;
+        $x = scryptBlockMixSalsa8($x);
+    }
+
+    for ($i = 0; $i < $n; $i++) {
+        $j = $x[16] & ($n - 1);
+        for ($k = 0; $k < 32; $k++) {
+            $x[$k] = scryptU32($x[$k] ^ $v[$j][$k]);
+        }
+        $x = scryptBlockMixSalsa8($x);
+    }
+
+    return pack('V*', ...$x);
+}
+
+function compactBitsToTargetHex($bitsHex)
+{
+    if (!isHexString($bitsHex) || strlen($bitsHex) != 8) {
+        return '';
+    }
+
+    $bitsHex = strtolower($bitsHex);
+    $exponent = hexdec(substr($bitsHex, 0, 2));
+    $mantissa = substr($bitsHex, 2, 6);
+
+    if ($exponent <= 3) {
+        $target = substr($mantissa, 0, max(0, $exponent * 2));
+    } else {
+        $target = $mantissa . str_repeat('00', $exponent - 3);
+    }
+
+    return str_pad(substr(strtolower($target), 0, 64), 64, '0', STR_PAD_LEFT);
+}
+
+function hex256ToFloatApprox($hex)
+{
+    if (!isHexString($hex)) {
+        return 0.0;
+    }
+
+    $hex = ltrim(strtolower($hex), '0');
+    if ($hex === '') {
+        return 0.0;
+    }
+
+    $len = strlen($hex);
+    $take = min(13, $len);
+    $mantissa = (float)hexdec(substr($hex, 0, $take));
+    return $mantissa * pow(16, $len - $take);
+}
+
+function estimateDifficultyFromDisplayHash($hashDisplayHex)
+{
+    $diff1Target = '00000000ffff0000000000000000000000000000000000000000000000000000';
+    $hashValue = hex256ToFloatApprox($hashDisplayHex);
+    if ($hashValue <= 0) {
+        return 0.0;
+    }
+
+    return hex256ToFloatApprox($diff1Target) / $hashValue;
+}
+
+function formatDebugFloat($value)
+{
+    if (!is_numeric($value)) {
+        return '0';
+    }
+
+    return sprintf('%.12g', (float)$value);
+}
+
+function floatToHex256Approx($value)
+{
+    $value = (float)$value;
+    if ($value <= 0 || !is_finite($value)) {
+        return str_repeat('0', 64);
+    }
+
+    $hex = '';
+    for ($pos = 63; $pos >= 0; $pos--) {
+        $place = pow(16, $pos);
+        if (!is_finite($place) || $place <= 0) {
+            $digit = 0;
+        } else {
+            $digit = (int)floor($value / $place);
+            if ($digit < 0) $digit = 0;
+            if ($digit > 15) $digit = 15;
+            $value -= $digit * $place;
+            if ($value < 0) $value = 0;
+        }
+        $hex .= dechex($digit);
+    }
+
+    return strtolower(substr($hex, -64));
+}
+
+function difficultyToTargetHexApprox($difficulty)
+{
+    $difficulty = (float)$difficulty;
+    if ($difficulty <= 0) {
+        return '';
+    }
+
+    $diff1Target = '00000000ffff0000000000000000000000000000000000000000000000000000';
+    $targetValue = hex256ToFloatApprox($diff1Target) / $difficulty;
+
+    return floatToHex256Approx($targetValue);
+}
+
+function reverseHex32Words($hex)
+{
+    if (!isHexString($hex) || strlen($hex) % 8 !== 0) {
+        return '';
+    }
+
+    return implode('', array_reverse(str_split(strtolower($hex), 8)));
+}
+
+function reverseBytesInsideHex32Words($hex)
+{
+    if (!isHexString($hex) || strlen($hex) % 8 !== 0) {
+        return '';
+    }
+
+    $out = '';
+    foreach (str_split(strtolower($hex), 8) as $word) {
+        $out .= swapEndian($word);
+    }
+    return $out;
+}
+
+function localPowDifficultyVariants($hashInternal)
+{
+    $variants = [];
+
+    if (!isHexString($hashInternal) || strlen($hashInternal) !== 64) {
+        return $variants;
+    }
+
+    $variants['internal'] = strtolower($hashInternal);
+    $variants['byteReverse'] = swapEndian($hashInternal);
+    $variants['wordReverse'] = reverseHex32Words($hashInternal);
+    $variants['wordBytesReverse'] = reverseBytesInsideHex32Words($hashInternal);
+
+    $out = [];
+    foreach ($variants as $name => $hashHex) {
+        $out[$name] = [
+            'hash' => $hashHex,
+            'diff' => estimateDifficultyFromDisplayHash($hashHex),
+        ];
+    }
+
+    return $out;
+}
+
+function buildMiningHeaderHex($job, $merkleRoot, $ntime, $nonce)
+{
+    // [CC-Stratum-3-075]
+    // Python BlockTemplate.serialize_header() style for diagnostics/hash-context:
+    // version big-endian, prevhash in Stratum/mining context, merkle as ser_uint256_be,
+    // ntime raw miner bytes, bits big-endian, nonce raw miner bytes.
     if (empty($job['version']) || empty($job['prevhash']) || empty($job['nbits'])) {
         return false;
     }
 
+    if (!isHexString($job['version']) || strlen($job['version']) != 8) {
+        return false;
+    }
+
+    if (!isHexString($job['prevhash']) || strlen($job['prevhash']) != 64) {
+        return false;
+    }
+
     if (!isHexString($merkleRoot) || strlen($merkleRoot) != 64) {
+        return false;
+    }
+
+    if (!isHexString($job['nbits']) || strlen($job['nbits']) != 8) {
         return false;
     }
 
@@ -1496,14 +2649,13 @@ function buildBlockHeaderHex($job, $merkleRoot, $ntime, $nonce)
         return false;
     }
 
-    $version = uint32le(hexdec($job['version']));
-    $prevhash = strtolower($job['prevhash']);
-    $merkle = swapEndian($merkleRoot);
-    $time = swapEndian(strtolower($ntime));
-    $bits = swapEndian(strtolower($job['nbits']));
-    $nonceHex = swapEndian(strtolower($nonce));
-
-    $headerHex = $version . $prevhash . $merkle . $time . $bits . $nonceHex;
+    $headerHex = '';
+    $headerHex .= strtolower($job['version']);
+    $headerHex .= strtolower($job['prevhash']);
+    $headerHex .= swapEndian(strtolower($merkleRoot));
+    $headerHex .= strtolower($ntime);
+    $headerHex .= strtolower($job['nbits']);
+    $headerHex .= strtolower($nonce);
 
     if (strlen($headerHex) != 160 || !isHexString($headerHex)) {
         return false;
@@ -1512,10 +2664,66 @@ function buildBlockHeaderHex($job, $merkleRoot, $ntime, $nonce)
     return $headerHex;
 }
 
-
-function buildBlockHex($job, $headerHex, $coinbaseHex)
+function buildSubmitHeaderHex($job, $merkleRoot, $ntime, $nonce)
 {
-    if (!isHexString($headerHex) || strlen($headerHex) != 160) {
+    if (empty($job['version']) || empty($job['prevhash']) || empty($job['nbits'])) {
+        return false;
+    }
+
+    if (!isHexString($job['version']) || strlen($job['version']) != 8) {
+        return false;
+    }
+
+    if (!isHexString($job['prevhash']) || strlen($job['prevhash']) != 64) {
+        return false;
+    }
+
+    if (!isHexString($merkleRoot) || strlen($merkleRoot) != 64) {
+        return false;
+    }
+
+    if (!isHexString($job['nbits']) || strlen($job['nbits']) != 8) {
+        return false;
+    }
+
+    if (!isHexString($ntime) || strlen($ntime) != 8) {
+        return false;
+    }
+
+    if (!isHexString($nonce) || strlen($nonce) != 8) {
+        return false;
+    }
+
+    // Core submitblock wire-format header, matching the old Python
+    // BlockTemplate.serialize(): all uint32 fields little-endian, prevhash and
+    // merkle root in serialized internal byte order.
+    $headerHex = '';
+    $headerHex .= uint32le(hexdec($job['version']));
+    $headerHex .= strtolower($job['prevhash']);
+    $headerHex .= strtolower($merkleRoot);
+    $headerHex .= uint32le(hexdec($ntime));
+    $headerHex .= uint32le(hexdec($job['nbits']));
+    $headerHex .= uint32le(hexdec($nonce));
+
+    if (strlen($headerHex) != 160 || !isHexString($headerHex)) {
+        return false;
+    }
+
+    return $headerHex;
+}
+
+// Backward-compatible alias for older debug references. New code should call
+// buildMiningHeaderHex() or buildSubmitHeaderHex() explicitly.
+function buildBlockHeaderHex($job, $merkleRoot, $ntime, $nonce)
+{
+    return buildMiningHeaderHex($job, $merkleRoot, $ntime, $nonce);
+}
+
+function buildBlockHex($job, $merkleRoot, $ntime, $nonce, $coinbaseHex)
+{
+    $headerHex = buildSubmitHeaderHex($job, $merkleRoot, $ntime, $nonce);
+
+    if ($headerHex === false) {
         return false;
     }
 
@@ -1541,6 +2749,382 @@ function getBlockTransactionCount($job)
 {
     $transactions = isset($job['transactions']) && is_array($job['transactions']) ? $job['transactions'] : [];
     return 1 + count($transactions);
+}
+
+
+function headerEquivalencePath()
+{
+    return logFilePath('header_equivalence.log');
+}
+
+function headerEquivalenceLine($message)
+{
+    if (!defined('DEBUG_HEADER_EQUIVALENCE') || !DEBUG_HEADER_EQUIVALENCE) {
+        return;
+    }
+
+    $message = timestampedLogLine($message);
+    $extra = '';
+    if (($message != '.') && (substr($message, -1) != "\n")) {
+        $extra = "\n";
+    }
+
+    file_put_contents(headerEquivalencePath(), $message . $extra, FILE_APPEND);
+}
+
+function logHeaderEquivalence($connectionId, $worker, $jobId, $result, $ntime, $nonce)
+{
+    if (!defined('DEBUG_HEADER_EQUIVALENCE') || !DEBUG_HEADER_EQUIVALENCE) {
+        return;
+    }
+
+    $miningHeaderHex = isset($result['miningHeaderHex']) ? strtolower($result['miningHeaderHex']) : '';
+    $submitHeaderHex = isset($result['submitHeaderHex']) ? strtolower($result['submitHeaderHex']) : '';
+    $blockHeaderHex = '';
+
+    if (isset($result['blockHex']) && isHexString($result['blockHex']) && strlen($result['blockHex']) >= 160) {
+        $blockHeaderHex = strtolower(substr($result['blockHex'], 0, 160));
+    }
+
+    $wordSwapMiningHeaderHex = '';
+    if (isHexString($miningHeaderHex) && strlen($miningHeaderHex) == 160) {
+        $wordSwapMiningHeaderHex = reverseBytesInsideHex32Words($miningHeaderHex);
+    }
+
+    $submitEqualsBlockHeader = ($submitHeaderHex !== '' && $blockHeaderHex !== '' && $submitHeaderHex === $blockHeaderHex) ? 'yes' : 'no';
+    $submitEqualsMining = ($submitHeaderHex !== '' && $miningHeaderHex !== '' && $submitHeaderHex === $miningHeaderHex) ? 'yes' : 'no';
+    $submitEqualsWordSwapMining = ($submitHeaderHex !== '' && $wordSwapMiningHeaderHex !== '' && $submitHeaderHex === $wordSwapMiningHeaderHex) ? 'yes' : 'no';
+
+    $job = isset($result['job']) && is_array($result['job']) ? $result['job'] : [];
+
+    $line = date('Y-m-d H:i:s') .
+        ' connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' height=' . (isset($job['height']) ? $job['height'] : 0) .
+        ' ntime=' . coreFormatValue($ntime) .
+        ' nonce=' . coreFormatValue($nonce) .
+        ' rpcPrev=' . (isset($job['rpcPrev']) ? strtolower($job['rpcPrev']) : '') .
+        ' stratumPrev=' . (isset($job['prevhash']) ? strtolower($job['prevhash']) : '') .
+        ' merkleRoot=' . (isset($result['merkleRoot']) ? strtolower($result['merkleRoot']) : '') .
+        ' coinbaseHash=' . (isset($result['coinbaseHash']) ? strtolower($result['coinbaseHash']) : '') .
+        ' submitEqualsBlockHeader=' . $submitEqualsBlockHeader .
+        ' submitEqualsMining=' . $submitEqualsMining .
+        ' submitEqualsWordSwapMining=' . $submitEqualsWordSwapMining .
+        ' miningHeaderHex=' . $miningHeaderHex .
+        ' wordSwapMiningHeaderHex=' . $wordSwapMiningHeaderHex .
+        ' submitHeaderHex=' . $submitHeaderHex .
+        ' blockHeaderHex=' . $blockHeaderHex;
+
+    headerEquivalenceLine($line);
+
+    coreTraceLine(date('Y-m-d H:i:s') .
+        ' HEADER_EQUIV_WRITTEN connection=' . coreFormatValue($connectionId) .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' submitEqualsWordSwapMining=' . $submitEqualsWordSwapMining .
+        ' submitEqualsBlockHeader=' . $submitEqualsBlockHeader);
+}
+
+function corePrecheckPath($errorsOnly = false)
+{
+    return logFilePath($errorsOnly ? 'core_precheck_errors.log' : 'core_precheck.log');
+}
+
+function coreLogLine($message, $errorsOnly = false)
+{
+    $message = timestampedLogLine($message);
+    $extra = '';
+    if (($message != '.') && (substr($message, -1) != "\n")) {
+        $extra = "\n";
+    }
+
+    file_put_contents(corePrecheckPath($errorsOnly), $message . $extra, FILE_APPEND);
+}
+
+function corePrecheckTracePath()
+{
+    return logFilePath('core_precheck_trace.log');
+}
+
+function coreTraceLine($message)
+{
+    if (!defined('DEBUG_CORE_PRECHECK') || !DEBUG_CORE_PRECHECK) {
+        return;
+    }
+
+    $message = timestampedLogLine($message);
+    $extra = '';
+    if (($message != '.') && (substr($message, -1) != "\n")) {
+        $extra = "\n";
+    }
+
+    file_put_contents(corePrecheckTracePath(), $message . $extra, FILE_APPEND);
+}
+
+
+function initializeCorePrecheckLogs()
+{
+    static $done = false;
+
+    if ($done) {
+        return;
+    }
+
+    $enabled = (defined('DEBUG_CORE_PRECHECK') && DEBUG_CORE_PRECHECK) ? 'yes' : 'no';
+    $headerEq = (defined('DEBUG_HEADER_EQUIVALENCE') && DEBUG_HEADER_EQUIVALENCE) ? 'yes' : 'no';
+    $submitheader = (defined('DEBUG_CORE_SUBMITHEADER') && DEBUG_CORE_SUBMITHEADER) ? 'yes' : 'no';
+
+    $parts = [
+        'CORE_PRECHECK_INIT enabled=' . $enabled,
+        'submitheader=' . $submitheader,
+        'headerEquivalence=' . $headerEq,
+    ];
+
+    if ($enabled === 'yes') {
+        $mainPath = corePrecheckPath(false);
+        $errorPath = corePrecheckPath(true);
+        $tracePath = corePrecheckTracePath();
+        @file_put_contents($mainPath, '', FILE_APPEND);
+        @file_put_contents($errorPath, '', FILE_APPEND);
+        @file_put_contents($tracePath, '', FILE_APPEND);
+        $parts[] = 'log=' . $mainPath;
+        $parts[] = 'errors=' . $errorPath;
+        $parts[] = 'trace=' . $tracePath;
+    }
+
+    if ($headerEq === 'yes') {
+        $headerEqPath = headerEquivalencePath();
+        @file_put_contents($headerEqPath, '', FILE_APPEND);
+        $parts[] = 'headerEquivalenceLog=' . $headerEqPath;
+    }
+
+    L(implode(' ', $parts));
+
+    if ($enabled === 'yes') {
+        $initLine = date('Y-m-d H:i:s') . ' ' . implode(' ', $parts);
+        coreLogLine($initLine, false);
+        coreTraceLine($initLine);
+    }
+
+    $done = true;
+}
+
+function logCorePrecheckSkipped($connectionId, $worker, $jobId, $reason, $ntime, $nonce)
+{
+    if (!defined('DEBUG_CORE_PRECHECK') || !DEBUG_CORE_PRECHECK) {
+        return;
+    }
+
+    initializeCorePrecheckLogs();
+
+    $line = date('Y-m-d H:i:s') .
+        ' PRECHECK_SKIPPED connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' reason=' . coreFormatValue($reason) .
+        ' ntime=' . coreFormatValue($ntime) .
+        ' nonce=' . coreFormatValue($nonce);
+
+    coreLogLine($line, false);
+    coreLogLine($line, true);
+}
+
+function coreFormatValue($value)
+{
+    if ($value === null) {
+        return 'null';
+    }
+    if ($value === true) {
+        return 'true';
+    }
+    if ($value === false) {
+        return 'false';
+    }
+    if (is_array($value)) {
+        return str_replace(["\n", "\r", "\t"], ' ', json_encode($value));
+    }
+    return str_replace(["\n", "\r", "\t", ' '], [' ', ' ', ' ', '_'], (string)$value);
+}
+
+function coreRpcResultText($rpc)
+{
+    if (!is_array($rpc)) {
+        return 'not-run';
+    }
+
+    if (empty($rpc['ok'])) {
+        return 'rpc-error:' . coreFormatValue(isset($rpc['error']) ? $rpc['error'] : 'unknown');
+    }
+
+    return coreFormatValue(array_key_exists('result', $rpc) ? $rpc['result'] : null);
+}
+
+function corePrecheckBlock($result, $connectionId = null, $worker = '', $jobId = '')
+{
+    $empty = [
+        'enabled' => false,
+        'proposal' => null,
+        'submitheader' => null,
+        'proposalText' => 'disabled',
+        'submitheaderText' => 'disabled',
+    ];
+
+    if (!defined('DEBUG_CORE_PRECHECK') || !DEBUG_CORE_PRECHECK) {
+        return $empty;
+    }
+
+    coreTraceLine(date('Y-m-d H:i:s') .
+        ' PRECHECK_BLOCK_ENTER connection=' . coreFormatValue($connectionId) .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId));
+
+    $blockHex = isset($result['blockHex']) ? $result['blockHex'] : '';
+    $headerHex = isset($result['submitHeaderHex']) ? $result['submitHeaderHex'] : (isset($result['headerHex']) ? $result['headerHex'] : '');
+
+    if (!isHexString($blockHex)) {
+        $empty['enabled'] = true;
+        $empty['proposalText'] = 'local-error:bad-blockhex';
+        coreTraceLine(date('Y-m-d H:i:s') .
+            ' PRECHECK_BLOCK_BADHEX connection=' . coreFormatValue($connectionId) .
+            ' worker=' . coreFormatValue($worker) .
+            ' job=' . coreFormatValue($jobId));
+        return $empty;
+    }
+
+    coreTraceLine(date('Y-m-d H:i:s') .
+        ' PRECHECK_PROPOSAL_START connection=' . coreFormatValue($connectionId) .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' blockBytes=' . (strlen($blockHex) / 2));
+
+    $proposal = daemonRpcDetailed('getblocktemplate', [[
+        'mode' => 'proposal',
+        'data' => $blockHex,
+    ]]);
+
+    coreTraceLine(date('Y-m-d H:i:s') .
+        ' PRECHECK_PROPOSAL_DONE connection=' . coreFormatValue($connectionId) .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' proposal=' . coreRpcResultText($proposal));
+
+    $submitheader = null;
+    if (defined('DEBUG_CORE_SUBMITHEADER') && DEBUG_CORE_SUBMITHEADER && isHexString($headerHex) && strlen($headerHex) == 160) {
+        coreTraceLine(date('Y-m-d H:i:s') .
+            ' PRECHECK_SUBMITHEADER_START connection=' . coreFormatValue($connectionId) .
+            ' worker=' . coreFormatValue($worker) .
+            ' job=' . coreFormatValue($jobId));
+        $submitheader = daemonRpcDetailed('submitheader', [$headerHex]);
+        coreTraceLine(date('Y-m-d H:i:s') .
+            ' PRECHECK_SUBMITHEADER_DONE connection=' . coreFormatValue($connectionId) .
+            ' worker=' . coreFormatValue($worker) .
+            ' job=' . coreFormatValue($jobId) .
+            ' submitheader=' . coreRpcResultText($submitheader));
+    }
+
+    return [
+        'enabled' => true,
+        'proposal' => $proposal,
+        'submitheader' => $submitheader,
+        'proposalText' => coreRpcResultText($proposal),
+        'submitheaderText' => ($submitheader === null ? 'disabled' : coreRpcResultText($submitheader)),
+    ];
+}
+
+function corePrecheckIsSuspicious($proposalText, $submitClassification)
+{
+    $normalProposal = ['null', 'high-hash', 'duplicate', 'duplicate-invalid', 'duplicate-inconclusive'];
+
+    if (!in_array($proposalText, $normalProposal, true)) {
+        return true;
+    }
+
+    $normalSubmit = ['accepted', 'high-hash', 'duplicate'];
+    return !in_array($submitClassification, $normalSubmit, true);
+}
+
+function logCorePrecheck($connectionId, $worker, $jobId, $result, $corePrecheck, $submit, $classification, $ntime, $nonce)
+{
+    global $sessions;
+
+    if (!is_array($corePrecheck) || empty($corePrecheck['enabled'])) {
+        coreTraceLine(date('Y-m-d H:i:s') .
+            ' PRECHECK_COMPACT_SKIP connection=' . $connectionId .
+            ' worker=' . coreFormatValue($worker) .
+            ' job=' . coreFormatValue($jobId) .
+            ' reason=precheck-disabled-or-invalid');
+        return;
+    }
+
+    $now = time();
+    $job = isset($result['job']) ? $result['job'] : [];
+    $proposalText = isset($corePrecheck['proposalText']) ? $corePrecheck['proposalText'] : 'unknown';
+    $submitheaderText = isset($corePrecheck['submitheaderText']) ? $corePrecheck['submitheaderText'] : 'disabled';
+    $submitText = isset($submit['result']) ? coreFormatValue($submit['result']) : 'null';
+
+    $submittedJobDiff = 0.0;
+    $nextSessionDiff = 0.0;
+    $vardiffInterval = 'unknown';
+
+    if (isset($sessions[$connectionId]['lastSubmittedJobDifficulty'])) {
+        $submittedJobDiff = (float)$sessions[$connectionId]['lastSubmittedJobDifficulty'];
+    }
+    if (isset($sessions[$connectionId]['lastNextSessionDifficulty'])) {
+        $nextSessionDiff = (float)$sessions[$connectionId]['lastNextSessionDifficulty'];
+    }
+    if (isset($sessions[$connectionId]) && array_key_exists('lastVardiffInterval', $sessions[$connectionId])) {
+        $vardiffInterval = ($sessions[$connectionId]['lastVardiffInterval'] === null) ? 'first' : $sessions[$connectionId]['lastVardiffInterval'];
+    }
+
+    $line = date('Y-m-d H:i:s', $now) .
+        ' connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' height=' . (isset($job['height']) ? $job['height'] : 0) .
+        ' proposal=' . $proposalText .
+        ' submitheader=' . $submitheaderText .
+        ' submitblock=' . $submitText .
+        ' classification=' . $classification .
+        ' submittedJobDiff=' . sprintf('%.8f', $submittedJobDiff) .
+        ' nextSessionDiff=' . sprintf('%.8f', $nextSessionDiff) .
+        ' vardiffInterval=' . $vardiffInterval .
+        ' blockBytes=' . (isset($result['blockHex']) ? (strlen($result['blockHex']) / 2) : 0) .
+        ' ntime=' . coreFormatValue($ntime) .
+        ' nonce=' . coreFormatValue($nonce);
+
+    coreLogLine($line, false);
+    coreTraceLine(date('Y-m-d H:i:s', $now) .
+        ' PRECHECK_COMPACT_WRITTEN connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' proposal=' . $proposalText .
+        ' classification=' . coreFormatValue($classification));
+
+    if (!corePrecheckIsSuspicious($proposalText, $classification)) {
+        return;
+    }
+
+    $detail = $line .
+        ' coinbaseHash=' . (isset($result['coinbaseHash']) ? $result['coinbaseHash'] : '') .
+        ' merkleRoot=' . (isset($result['merkleRoot']) ? $result['merkleRoot'] : '') .
+        ' rpcPrev=' . (isset($job['rpcPrev']) ? $job['rpcPrev'] : '') .
+        ' stratumPrev=' . (isset($job['prevhash']) ? $job['prevhash'] : '') .
+        ' version=' . (isset($job['version']) ? $job['version'] : '') .
+        ' nbits=' . (isset($job['nbits']) ? $job['nbits'] : '') .
+        ' submitHeaderHex=' . (isset($result['submitHeaderHex']) ? $result['submitHeaderHex'] : '') .
+        ' miningHeaderHex=' . (isset($result['miningHeaderHex']) ? $result['miningHeaderHex'] : '') .
+        ' blockHexPrefix=' . (isset($result['blockHex']) ? substr($result['blockHex'], 0, 240) : '') .
+        ' proposalRaw=' . coreFormatValue(isset($corePrecheck['proposal']) ? $corePrecheck['proposal'] : null) .
+        ' submitRaw=' . coreFormatValue($submit);
+
+    coreLogLine($detail, true);
+    coreTraceLine(date('Y-m-d H:i:s', $now) .
+        ' PRECHECK_ERROR_DETAIL_WRITTEN connection=' . $connectionId .
+        ' worker=' . coreFormatValue($worker) .
+        ' job=' . coreFormatValue($jobId) .
+        ' proposal=' . $proposalText .
+        ' classification=' . coreFormatValue($classification));
 }
 
 function classifySubmitBlockResult($submit)
@@ -1672,16 +3256,125 @@ function submitBlock($blockHex)
 {
     global $config;
 
-    $result = daemonRpc($config['coin']['submitBlockRpc'], [$blockHex]);
+    $rpc = daemonRpcDetailed($config['coin']['submitBlockRpc'], [$blockHex]);
+
+    if (empty($rpc['ok'])) {
+        return [
+            'accepted' => false,
+            'result' => 'rpc-error:' . coreFormatValue(isset($rpc['error']) ? $rpc['error'] : 'unknown'),
+            'rpc' => $rpc,
+        ];
+    }
+
+    $result = array_key_exists('result', $rpc) ? $rpc['result'] : null;
 
     return [
         'accepted' => ($result === null),
         'result' => $result,
+        'rpc' => $rpc,
     ];
 }
+function initWorkerIdentity($connectionId, $worker)
+{
+    global $sessions;
+
+    // Validate and decode once per authorize. The resulting scriptPubKey is
+    // reused for jobs so repeated notify/vardiff cycles do not re-decode the
+    // same worker address.
+    $scriptPubKey = addressToScriptPubKey($worker);
+    $valid = ($scriptPubKey !== false);
+    $identity = [
+        'valid' => $valid,
+        'publicKeyId' => $valid ? $worker : '',
+        'workerName' => $worker,
+        'scriptPubKey' => $valid ? $scriptPubKey : '',
+    ];
+
+    $sessions[$connectionId]['workerIdentity'] = $identity;
+
+    D('WORKER_IDENTITY connection=' . $connectionId .
+        ' worker=' . $worker .
+        ' valid=' . ($valid ? 'yes' : 'no') .
+        ' publicKeyId=' . ($identity['publicKeyId'] !== '' ? $identity['publicKeyId'] : '-'));
+
+    return $identity;
+}
+
+function getWorkerIdentityPublicKeyId($connectionId)
+{
+    global $sessions;
+
+    if (empty($sessions[$connectionId]['workerIdentity']['valid'])) {
+        return '';
+    }
+
+    return isset($sessions[$connectionId]['workerIdentity']['publicKeyId'])
+        ? $sessions[$connectionId]['workerIdentity']['publicKeyId']
+        : '';
+}
+
+function getWorkerIdentityScriptPubKey($connectionId)
+{
+    global $sessions;
+
+    if (empty($sessions[$connectionId]['workerIdentity']['valid'])) {
+        return '';
+    }
+
+    return isset($sessions[$connectionId]['workerIdentity']['scriptPubKey'])
+        ? $sessions[$connectionId]['workerIdentity']['scriptPubKey']
+        : '';
+}
+
+function rememberWorkerDifficulty($connectionId, $difficulty, $timestamp = null)
+{
+    global $workers;
+
+    $publicKeyId = getWorkerIdentityPublicKeyId($connectionId);
+    if ($publicKeyId === '') {
+        return false;
+    }
+
+    if ($timestamp === null) {
+        $timestamp = time();
+    }
+
+    if (!isset($workers[$publicKeyId]) || !is_array($workers[$publicKeyId])) {
+        $workers[$publicKeyId] = [
+            'aggregateCount' => 0,
+            'sumSubsidy' => 0,
+        ];
+    }
+
+    $workers[$publicKeyId]['difficulty'] = $difficulty;
+    $workers[$publicKeyId]['lastDifficultySeen'] = $timestamp;
+
+    return true;
+}
+
 function validPublicKey($worker)
 {
-    return addressToScriptPubKey($worker) !== false;
+    static $cache = [];
+
+    $key = is_string($worker) ? $worker : '';
+    if ($key === '') {
+        return false;
+    }
+
+    if (isset($cache[$key])) {
+        return $cache[$key];
+    }
+
+    // Cheap syntactic/config validation only. No RPC, no filesystem, no hot-path
+    // work. Address-prefix rules are enforced by addressToScriptPubKey().
+    $ok = (addressToScriptPubKey($key) !== false);
+
+    if (count($cache) > 1024) {
+        array_shift($cache);
+    }
+    $cache[$key] = $ok;
+
+    return $ok;
 }
 
 function getRewardScriptPubKey()
@@ -1716,6 +3409,10 @@ function addressToScriptPubKey($address)
 {
     global $config;
 
+    if (!is_string($address) || $address === '') {
+        return false;
+    }
+
     $decoded = decodeBase58Check($address);
 
     if ($decoded === false || strlen($decoded) != 21) {
@@ -1723,13 +3420,35 @@ function addressToScriptPubKey($address)
     }
 
     $version = ord($decoded[0]);
-    if (!empty($config['coin']['addressVersions']) && !in_array($version, $config['coin']['addressVersions'])) {
-        return false;
+    $hash160 = bin2hex(substr($decoded, 1, 20));
+    $versions = isset($config['coin']['addressVersions']) && is_array($config['coin']['addressVersions'])
+        ? $config['coin']['addressVersions']
+        : [];
+
+    // Backward-compatible flat list means P2PKH only. The preferred generic
+    // form is ['p2pkh' => [..], 'p2sh' => [..]]. Empty config rejects all
+    // Base58 addresses: after conversion to scriptPubKey, Core cannot know
+    // whether the original address belonged to the wrong coin.
+    if (array_key_exists('p2pkh', $versions) || array_key_exists('p2sh', $versions)) {
+        $p2pkhVersions = isset($versions['p2pkh']) && is_array($versions['p2pkh']) ? $versions['p2pkh'] : [];
+        $p2shVersions = isset($versions['p2sh']) && is_array($versions['p2sh']) ? $versions['p2sh'] : [];
+    } else {
+        $p2pkhVersions = $versions;
+        $p2shVersions = [];
     }
 
-    $hash160 = bin2hex(substr($decoded, 1, 20));
+    $p2pkhVersions = array_map('intval', $p2pkhVersions);
+    $p2shVersions = array_map('intval', $p2shVersions);
 
-    return '76a914' . $hash160 . '88ac';
+    if (in_array($version, $p2pkhVersions, true)) {
+        return '76a914' . $hash160 . '88ac';
+    }
+
+    if (in_array($version, $p2shVersions, true)) {
+        return 'a914' . $hash160 . '87';
+    }
+
+    return false;
 }
 
 function decodeBase58Check($address)
@@ -1839,7 +3558,12 @@ function buildCoinbaseTransactionForJob(&$job, $rewardScriptPubKey)
     $placeholderHex = str_repeat('00', $placeholderBytes);
 
     $scriptSigPrefix = pushData($heightScript) . pushData($tagHex);
-    $scriptSigSuffix = '';
+
+    // Optional per-job uniqueness. This is placed after the extranonce
+    // placeholder so BFGMiner and CC-MINE both hash the same unique job data.
+    $uniqueHex = isset($job['coinbaseUniqueHex']) ? strtolower($job['coinbaseUniqueHex']) : '';
+    $scriptSigSuffix = ($uniqueHex !== '' && isHexString($uniqueHex)) ? pushData($uniqueHex) : '';
+
     $scriptSigHex = $scriptSigPrefix . $placeholderHex . $scriptSigSuffix;
 
     $txPrefix = '';
@@ -1892,34 +3616,42 @@ function buildMerkleBranchForJob(&$job)
 
 function buildMerkleBranchFromHashes($hashes)
 {
+    // [CC-Stratum-3-075]
+    // Slush/Python-style merkle steps algorithm. $hashes contains transaction
+    // hashes from GBT, without coinbase, in RPC/display order. Insert a null
+    // coinbase placeholder at position 0, then record level[1] as the sibling
+    // step for the coinbase path at each level. Branch entries are kept in
+    // internal byte order, matching calculateMerkleRoot().
     $branch = [];
-    $index = 0;
+    $level = [null];
 
-    while (count($hashes) > 0) {
-        if ((count($hashes) % 2) == 1) {
-            $hashes[] = $hashes[count($hashes) - 1];
+    foreach ($hashes as $hash) {
+        $hash = strtolower($hash);
+        if (!isHexString($hash) || strlen($hash) != 64) {
+            return [];
+        }
+        $bin = hex2bin(swapEndian($hash));
+        if ($bin === false) {
+            return [];
+        }
+        $level[] = $bin;
+    }
+
+    while (count($level) > 1) {
+        if (isset($level[1]) && $level[1] !== null) {
+            $branch[] = bin2hex($level[1]);
         }
 
-        $sibling = ($index % 2 == 0) ? $index + 1 : $index - 1;
-
-        if (isset($hashes[$sibling])) {
-            $branch[] = swapEndian($hashes[$sibling]);
+        if ((count($level) % 2) == 1) {
+            $level[] = $level[count($level) - 1];
         }
 
-        $next = [];
-
-        for ($i = 0; $i < count($hashes); $i += 2) {
-            $left = hex2bin(swapEndian($hashes[$i]));
-            $right = hex2bin(swapEndian($hashes[$i + 1]));
-            $next[] = swapEndian(bin2hex(doubleSha256Bin($left . $right)));
+        $next = [null];
+        for ($i = 2; $i < count($level); $i += 2) {
+            $next[] = doubleSha256Bin($level[$i] . $level[$i + 1]);
         }
 
-        $hashes = $next;
-        $index = (int)floor($index / 2);
-
-        if (count($hashes) == 1) {
-            break;
-        }
+        $level = $next;
     }
 
     return $branch;
@@ -1931,17 +3663,28 @@ function calculateMerkleRoot($coinbaseHashHex, $branch)
         return false;
     }
 
-    $root = hex2bin(swapEndian($coinbaseHashHex));
+    /*
+       Keep merkle hashes in the internal byte order used inside the
+       serialized block header.
+
+       doubleSha256Hex($coinbaseTx) already returns the raw digest byte order.
+       For a coinbase-only block, the merkle root in the block header must be
+       exactly that digest, not swapEndian($digest).
+
+       buildMerkleBranchFromHashes() stores branch entries in internal byte
+       order, so they can be concatenated directly here.
+    */
+    $root = hex2bin(strtolower($coinbaseHashHex));
 
     foreach ($branch as $step) {
         if (!isHexString($step)) {
             return false;
         }
 
-        $root = doubleSha256Bin($root . hex2bin($step));
+        $root = doubleSha256Bin($root . hex2bin(strtolower($step)));
     }
 
-    return swapEndian(bin2hex($root));
+    return bin2hex($root);
 }
 
 function encodeScriptNumber($value)
@@ -2028,102 +3771,3 @@ function uint64le($value)
     $hi = ($value / 4294967296) & 0xffffffff;
     return uint32le($lo) . uint32le($hi);
 }
-
-
-/* =========================
-   hash-scrypt.c
-   =========================
-
-Compile on Linux/Debian/Ubuntu:
-
-    gcc -O2 -Wall hash-scrypt.c -o hash-scrypt -lcrypto
-    chmod +x hash-scrypt
-
-Usage:
-
-    ./hash-scrypt <160-char-header-hex>
-
-This helper calculates Litecoin/eGulden-style scrypt PoW:
-
-    scrypt_1024_1_1_256(header, header)
-
-It prints the resulting hash in reversed/display order so PHP can compare it
-lexicographically against the big-endian target hex.
-*/
-
-/*
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <ctype.h>
-#include <openssl/evp.h>
-
-static int hexval(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static int hex2bin(const char *hex, unsigned char *out, size_t outlen)
-{
-    size_t len = strlen(hex);
-    size_t i;
-
-    if (len != outlen * 2) return 0;
-
-    for (i = 0; i < outlen; i++) {
-        int hi = hexval(hex[i * 2]);
-        int lo = hexval(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return 0;
-        out[i] = (unsigned char)((hi << 4) | lo);
-    }
-
-    return 1;
-}
-
-int main(int argc, char **argv)
-{
-    unsigned char header[80];
-    unsigned char hash[32];
-    int i;
-
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <80-byte-header-hex>
-", argv[0]);
-        return 1;
-    }
-
-    if (!hex2bin(argv[1], header, sizeof(header))) {
-        fprintf(stderr, "invalid header hex
-");
-        return 1;
-    }
-
-    if (!EVP_PBE_scrypt(
-            (const char *)header,
-            sizeof(header),
-            header,
-            sizeof(header),
-            1024,
-            1,
-            1,
-            0,
-            hash,
-            sizeof(hash))) {
-        fprintf(stderr, "EVP_PBE_scrypt failed
-");
-        return 1;
-    }
-
-    for (i = 31; i >= 0; i--) {
-        printf("%02x", hash[i]);
-    }
-    printf("
-");
-
-    return 0;
-}
-*/
-
