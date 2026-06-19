@@ -1,8 +1,19 @@
 <?php
-/* [CC-Stratum-3-091-2]
+/* [CC-Stratum-3-187-2]
 CommunityCoins Stratum PHP Skeleton
 
 Changes:
+- [CC-Stratum-3-187] Adds wire SEND logging and optional periodic keepalive mining.notify clean=false for GodMiner/MRR handshake diagnostics; based directly on CC-Stratum-3-172.
+- [CC-Stratum-3-172] Adds noSubmitDisconnectEscalation.bulldozerLimit as an absolute share-difficulty ceiling for heavy-rig damping experiments, independent of current network difficulty.
+- [CC-Stratum-3-169] Speeds up no-submit startup probing: after coalesced no-submit reconnects, first autoStart can jump to a fraction of current network difficulty instead of crawling from 0.001 by powers of 10.
+- [CC-Stratum-3-168] Based on CC-Stratum-3-164; ignores no-submit disconnects from sibling/standby sessions when the same public-key-id has submitted recently on another connection.
+- [CC-Stratum-3-164] Coalesces parallel no-submit disconnects and rate-limits auto difficulty escalation, so dual connections from one rig do not multiply difficulty too aggressively.
+- [CC-Stratum-3-163] Based on CC-Stratum-3-161; adds anonymous runtime no-submit disconnect escalation. After repeated authorize+notify disconnects without submits, the worker's next initial difficulty is multiplied by 10 up to network difficulty. No per-worker identities are required in config.
+- [CC-Stratum-3-161] Allows per-coin coreSubmitThrottle, vardiff and debugSettings in coins[coin] config; debug constants are now derived from config after applyCoinConfigFromMeta().
+- [CC-Stratum-3-160] Derives Core accepted-block cooldown from coin targetBlockSeconds; preserves 3-150 submitblock throttle and immediate miner-suggest difficulty handling.
+- [CC-Stratum-3-150] Based on CC-Stratum-3-108; honors mining.suggest_difficulty without the initial cap, adds per-worker submitblock throttle/cooldown for Core protection, and fixes worker logging in notify jobs.
+- [CC-Stratum-3-108] Based on CC-Stratum-3-102; restores applyCoinConfigFromMeta() lineage while adding minor diagnostics from 3-107.
+- [CC-Stratum-3-102] Extends meta.coin / coins[coin] support so per-coin config now derives daemon RPC, stratum port, poolRewardAddress, rewardScriptPubKey, addressVersions, coinbaseTag, algo, submitBlockRpc, powHash settings and optional name/symbol from conf.php.
 - Moves worker identity/public-key validation out of the VARDIFF hot path: authorize initializes workerIdentity once; suggest_difficulty and vardiff reuse that cached identity.
 - Makes local addressToScriptPubKey coin-prefix aware: configured P2PKH/P2SH addressVersions are now required before Base58 addresses are accepted.
 - Removes obsolete coinbaseMessage, keeps coinbaseTag as the only coinbase text hook, and moves name/symbol to optional meta config for conf.php overrides.
@@ -104,33 +115,32 @@ Changes:
 - keeps header debug hooks for BFGMiner/CC-MINE header comparison
 - vardiff-no-notify/header-debug synchronized version
 
-Original files:
 
-1. stratumData.php
+Main flow
+1. Configuration and data
    - global configuration
    - global runtime arrays
 
-2. stratumServer.php
+2. Stratum protocol
    - TCP socket listener
    - persistent client connections
    - JSON line buffering
    - request dispatch
 
-3. stratumMethods.php
+3. stratum Methods
    - mining.subscribe
    - mining.authorize
    - mining.submit
    - mining.set_difficulty helper
    - mining.notify helper
 
-4. daemonRpc.php
+4. Core methods
    - JSON-RPC calls to coin daemon
    - getblockchaininfo
    - getblocktemplate
    - submitblock
-   - custom X11 hash RPC
 
-5. templateLogic.php
+5. templateLogic
    - refreshTemplate
    - build coinbase
    - build coinb1 / coinb2
@@ -150,13 +160,15 @@ Naming policy:
    stratumData.php
    ========================= */
 
-define('CC_STRATUM_VERSION', 'CC-Stratum-3-091');
-define('CC_STRATUM_VERSION_SUMMARY', 'Cached worker identity; coin-prefix-aware address decoding; coinbaseTag-only config; interval mining_stats telemetry.');
+define('CC_STRATUM_VERSION', 'CC-Stratum-3-187');
+define('CC_STRATUM_VERSION_SUMMARY', 'Adds wire SEND logging and optional periodic keepalive notify diagnostics; based directly on CC-Stratum-3-172.');
 
 $config = [
     'meta' => [
         // Optional display metadata. Set real values in conf.php, not in the
         // generic miner core. These values must never affect consensus logic.
+        // coin selects a per-coin entry from $config['coins'] when present.
+        'coin' => '',
         'name' => '',
         'symbol' => '',
     ],
@@ -177,6 +189,9 @@ $config = [
             'p2pkh' => [],
             'p2sh' => [],
         ],
+        // Protocol target block spacing in seconds. Override per coin in
+        // conf.php, for example BOLI: 3 * 60.
+        'targetBlockSeconds' => 120,
     ],
     'root' => __DIR__ . '/',
     'debug' => true,
@@ -186,6 +201,15 @@ $config = [
 
     'closeAfter' => 7200,
     'notifyAfter' => 600,
+    // [CC-Stratum-3-187]
+    // Optional diagnostic keepalive: send mining.notify clean=false even when
+    // the block template did not change. Use to test miners/proxies that close
+    // after ~60s of no server-side activity. Disabled by default.
+    'periodicNotify' => [
+        'enabled' => false,
+        'seconds' => 30,
+        'cleanJobs' => false,
+    ],
     'templateCheckEvery' => 15,
 
     'poolTarget' => 0.001,
@@ -228,6 +252,65 @@ $config = [
         'reconnectReliefFactor' => 4,
     ],
 
+    // [CC-Stratum-3-150]
+    // Core protection is separate from VARDIFF. VARDIFF controls how often
+    // miners submit shares/jobs; this layer controls how often CC-MINE sends
+    // reconstructed block candidates to the daemon. Shares that are throttled
+    // here are still answered as accepted shares to keep miner/proxy behavior
+    // stable, but submitblock() is skipped.
+    'coreSubmitThrottle' => [
+        'enabled' => true,
+        // Generic Core noise protection: at most one submitblock attempt per
+        // worker in this window. This limits high-hash spam during ramp-up.
+        'minSecondsBetweenCoreSubmits' => 10,
+        // Chain damping: when null, derive this from coin.targetBlockSeconds.
+        // Set an integer here to override per-worker accepted-block cooldown.
+        'acceptedBlockCooldownSeconds' => null,
+    ],
+
+    // [CC-Stratum-3-163]
+    // Adaptive startup protection for rigs that repeatedly receive work but
+    // disconnect before submitting. This is runtime-only and keyed in memory;
+    // no per-worker identity has to be placed in conf.php.
+    'noSubmitDisconnectEscalation' => [
+        'enabled' => true,
+        'triggerAfter' => 2,
+        // First real probe after repeated no-submit cycles. A value of 0.25
+        // starts a heavy miner near one quarter of current network difficulty
+        // instead of crawling from 0.001.
+        'firstProbeNetworkFraction' => 0.25,
+        'factor' => 10,
+        'maxNetworkFraction' => 1.0,
+        // Absolute heavy-rig safety ceiling. When > 0 this overrides the
+        // network-derived cap for this no-submit startup/escalation path.
+        // Useful when network difficulty falls below a miner's practical
+        // minimum share difficulty. Example BOLI test: 50000.
+        'bulldozerLimit' => 0,
+        // Many rigs/proxies open two parallel connections and close them as a
+        // pair. Count that pair as one behavioral attempt.
+        'coalesceSeconds' => 20,
+        // Do not multiply difficulty more often than this per worker.
+        'minSecondsBetweenEscalations' => 60,
+        // If the same public-key-id submitted recently on another connection,
+        // treat a no-submit disconnect as a standby/sibling session, not a
+        // miner failure.
+        'ignoreNoSubmitAfterWorkerSubmitSeconds' => 300,
+    ],
+
+    // [CC-Stratum-3-161]
+    // Debug switches are kept in config so conf.php / coins[coin] can override
+    // them before constants are defined. Use the constant names as keys.
+    'debugSettings' => [
+        'DEBUG_HEADER' => true,
+        'DEBUG_HEADER_EQUIVALENCE' => false,
+        'DEBUG_2' => true,
+        'DEBUG_2_SUMMARY_SECONDS' => 300,
+        'DEBUG_CORE_PRECHECK' => false,
+        'DEBUG_CORE_SUBMITHEADER' => false,
+        'DEBUG_STRATUM_DEBUG' => true,
+        'DEBUG_LOCAL_POW' => false,
+    ],
+
     'ban' => [
         'threshold' => 25,
         'decaySeconds' => 3600,
@@ -240,6 +323,14 @@ $config = [
         'user' => 'rpcuser',
         'pass' => 'rpcpass',
     ],
+
+    // Optional multi-coin map for conf.php. If $config['meta']['coin'] is set
+    // and a matching entry exists here, applyCoinConfigFromMeta() derives:
+    // - $config['daemon'] from daemon or rpcHost/rpcPort/rpcUser/rpcPassword
+    // - $config['listenPort'] from stratumPort/listenPort
+    // - $config['coin'] fields such as poolRewardAddress, rewardScriptPubKey,
+    //   addressVersions, coinbaseTag, algo, submitBlockRpc and powHash settings.
+    'coins' => [],
 ];
 
 // Local deployment overrides. conf.php may set daemon credentials, payout
@@ -250,34 +341,86 @@ if (is_readable($localConfigFile)) {
     require $localConfigFile;
 }
 
+applyCoinConfigFromMeta();
+
+// [CC-Stratum-3-161]
+// Debug constants are immutable once defined in PHP. Therefore conf.php is
+// loaded first, applyCoinConfigFromMeta() merges coins[coin].debugSettings,
+// and only now do we define the constants from config.
+function normalizeDebugConfigValue($value, $default)
+{
+    if (is_bool($default)) {
+        if (is_bool($value)) {
+            return $value;
+        }
+        if (is_int($value) || is_float($value)) {
+            return ((int)$value) !== 0;
+        }
+        if (is_string($value)) {
+            $v = strtolower(trim($value));
+            if (in_array($v, ['1', 'true', 'yes', 'on'], true)) {
+                return true;
+            }
+            if (in_array($v, ['0', 'false', 'no', 'off', ''], true)) {
+                return false;
+            }
+        }
+        return (bool)$value;
+    }
+
+    if (is_int($default)) {
+        return (int)$value;
+    }
+
+    if (is_float($default)) {
+        return (float)$value;
+    }
+
+    return $value;
+}
+
+function defineDebugConfigConstant($name, $default)
+{
+    global $config;
+
+    $value = $default;
+    if (isset($config['debugSettings']) && is_array($config['debugSettings']) && array_key_exists($name, $config['debugSettings'])) {
+        $value = normalizeDebugConfigValue($config['debugSettings'][$name], $default);
+    }
+
+    if (!defined($name)) {
+        define($name, $value);
+    }
+}
+
 // Header comparison diagnostics for CC-MINE vs BFGMiner.
 // Turn off after collecting enough comparison data.
-define('DEBUG_HEADER', true);
+defineDebugConfigConstant('DEBUG_HEADER', true);
 
 // Header equivalence diagnostics. This is intentionally separate from
 // stratumDebug.log and Core precheck logs because it targets one question:
 // does the miner-facing header transform into the exact Core submit header?
-define('DEBUG_HEADER_EQUIVALENCE', false);
+defineDebugConfigConstant('DEBUG_HEADER_EQUIVALENCE', false);
 
 // Quiet mining telemetry. This writes compact interval summaries only.
-define('DEBUG_2', true);
-define('DEBUG_2_SUMMARY_SECONDS', 300);
+defineDebugConfigConstant('DEBUG_2', true);
+defineDebugConfigConstant('DEBUG_2_SUMMARY_SECONDS', 300);
 
 // Compact Core validation/precheck telemetry.
 // Proposal mode is useful because it asks Core to validate the reconstructed block
 // without treating this as the final mining submit path.
-define('DEBUG_CORE_PRECHECK', false);
+defineDebugConfigConstant('DEBUG_CORE_PRECHECK', false);
 
 // Optional header-only RPC diagnostic. Disabled by default because ordinary
 // vardiff shares normally do not meet network PoW and may add noise.
-define('DEBUG_CORE_SUBMITHEADER', false);
+defineDebugConfigConstant('DEBUG_CORE_SUBMITHEADER', false);
 
 // General stratum debug log. Disable for production/monitor-only mode.
-define('DEBUG_STRATUM_DEBUG', true);
+defineDebugConfigConstant('DEBUG_STRATUM_DEBUG', true);
 
 // Expensive but invaluable: local Litecoin-style scrypt PoW diagnostics.
 // Intended only during debugging. Does not affect acceptance logic.
-define('DEBUG_LOCAL_POW', false);
+defineDebugConfigConstant('DEBUG_LOCAL_POW', false);
 
 $stratum = [
     'nextClientId' => 1,
@@ -326,6 +469,155 @@ $template = [
     'transactions' => [],
     'raw' => null,
 ];
+
+
+function applyCoinConfigFromMeta()
+{
+    global $config;
+
+    $coin = '';
+    if (isset($config['meta']) && is_array($config['meta']) && !empty($config['meta']['coin'])) {
+        $coin = strtolower(trim((string)$config['meta']['coin']));
+        $config['meta']['coin'] = $coin;
+    }
+
+    if ($coin === '') {
+        return;
+    }
+
+    if (empty($config['coins']) || !is_array($config['coins']) || empty($config['coins'][$coin]) || !is_array($config['coins'][$coin])) {
+        if (function_exists('L')) {
+            L('CONFIG coin=' . $coin . ' no per-coin config found; using existing coin/daemon/listen settings');
+        }
+        return;
+    }
+
+    $coinConfig = $config['coins'][$coin];
+
+    if (!isset($config['daemon']) || !is_array($config['daemon'])) {
+        $config['daemon'] = [];
+    }
+    if (!isset($config['coin']) || !is_array($config['coin'])) {
+        $config['coin'] = [];
+    }
+    if (!isset($config['meta']) || !is_array($config['meta'])) {
+        $config['meta'] = [];
+    }
+
+    // Optional display metadata can live in each coin entry.
+    foreach (['name', 'symbol'] as $key) {
+        if (array_key_exists($key, $coinConfig)) {
+            $config['meta'][$key] = $coinConfig[$key];
+        }
+    }
+
+    // RPC/daemon config: support both nested and flat legacy-friendly forms.
+    if (!empty($coinConfig['daemon']) && is_array($coinConfig['daemon'])) {
+        foreach (['host', 'port', 'user', 'pass'] as $key) {
+            if (array_key_exists($key, $coinConfig['daemon'])) {
+                $config['daemon'][$key] = $coinConfig['daemon'][$key];
+            }
+        }
+    }
+
+    $daemonMap = [
+        'rpcHost' => 'host',
+        'rpcPort' => 'port',
+        'rpcUser' => 'user',
+        'rpcPassword' => 'pass',
+        'rpcPass' => 'pass',
+    ];
+
+    foreach ($daemonMap as $source => $target) {
+        if (array_key_exists($source, $coinConfig)) {
+            $config['daemon'][$target] = $coinConfig[$source];
+        }
+    }
+
+    if (array_key_exists('stratumPort', $coinConfig)) {
+        $config['listenPort'] = (int)$coinConfig['stratumPort'];
+    } elseif (array_key_exists('listenPort', $coinConfig)) {
+        $config['listenPort'] = (int)$coinConfig['listenPort'];
+    }
+
+    // Coin-specific behavior and address/reward data.
+    // Nested 'coin' wins as a grouped style, flat keys are also accepted.
+    if (!empty($coinConfig['coin']) && is_array($coinConfig['coin'])) {
+        foreach ($coinConfig['coin'] as $key => $value) {
+            $config['coin'][$key] = $value;
+        }
+    }
+
+    $coinKeys = [
+        'algo',
+        'powHashRpc',
+        'powHashMode',
+        'powHashHelper',
+        'submitBlockRpc',
+        'coinbaseTag',
+        'extranoncePlaceholderBytes',
+        'poolRewardAddress',
+        'rewardScriptPubKey',
+        'addressVersions',
+        'bech32',
+        'targetBlockSeconds',
+        'targetBlockTime',
+    ];
+
+    foreach ($coinKeys as $key) {
+        if (array_key_exists($key, $coinConfig)) {
+            $config['coin'][$key] = $coinConfig[$key];
+        }
+    }
+
+    // [CC-Stratum-3-161]
+    // Per-coin operational sections. This keeps generic defaults in
+    // stratum.php while allowing conf.php coins[coin] to tune runtime policy.
+    foreach (['vardiff', 'coreSubmitThrottle', 'debugSettings', 'noSubmitDisconnectEscalation', 'periodicNotify'] as $sectionKey) {
+        if (array_key_exists($sectionKey, $coinConfig) && is_array($coinConfig[$sectionKey])) {
+            if (!isset($config[$sectionKey]) || !is_array($config[$sectionKey])) {
+                $config[$sectionKey] = [];
+            }
+            $config[$sectionKey] = array_replace_recursive($config[$sectionKey], $coinConfig[$sectionKey]);
+        }
+    }
+
+    // Normalize numeric values after merging from conf.php.
+    if (isset($config['daemon']['port'])) {
+        $config['daemon']['port'] = (int)$config['daemon']['port'];
+    }
+    if (isset($config['coin']['extranoncePlaceholderBytes'])) {
+        $config['coin']['extranoncePlaceholderBytes'] = (int)$config['coin']['extranoncePlaceholderBytes'];
+    }
+
+    // [CC-Stratum-3-160]
+    // Protocol target spacing belongs to the coin. Accept both the new
+    // targetBlockSeconds key and the older targetBlockTime alias as seconds.
+    $coinTargetSeconds = 0;
+    if (isset($config['coin']['targetBlockSeconds']) && is_numeric($config['coin']['targetBlockSeconds'])) {
+        $coinTargetSeconds = (int)$config['coin']['targetBlockSeconds'];
+    } elseif (isset($config['coin']['targetBlockTime']) && is_numeric($config['coin']['targetBlockTime'])) {
+        $coinTargetSeconds = (int)$config['coin']['targetBlockTime'];
+    }
+    if ($coinTargetSeconds > 0) {
+        $config['coin']['targetBlockSeconds'] = $coinTargetSeconds;
+        if (!isset($config['vardiff']) || !is_array($config['vardiff'])) {
+            $config['vardiff'] = [];
+        }
+        $config['vardiff']['targetBlockSeconds'] = $coinTargetSeconds;
+    }
+
+    if (function_exists('L')) {
+        $rewardState = !empty($config['coin']['rewardScriptPubKey']) ? 'script' : (!empty($config['coin']['poolRewardAddress']) ? 'address' : 'missing');
+        L('CONFIG coin=' . $coin .
+            ' daemon=' . (isset($config['daemon']['host']) ? $config['daemon']['host'] : '?') .
+            ':' . (isset($config['daemon']['port']) ? $config['daemon']['port'] : '?') .
+            ' rpcUser=' . (isset($config['daemon']['user']) ? $config['daemon']['user'] : '?') .
+            ' stratumPort=' . (isset($config['listenPort']) ? $config['listenPort'] : '?') .
+            ' reward=' . $rewardState .
+            ' p2pkh=' . (isset($config['coin']['addressVersions']['p2pkh']) ? implode(',', (array)$config['coin']['addressVersions']['p2pkh']) : '?'));
+    }
+}
 
 /* =========================
    stratumServer.php
@@ -453,6 +745,7 @@ function handleSocketRequests($deadline)
                     if ($response === null) {
                         continue;
                     }
+                    D('SEND[' . $connectionId . ']: ' . $response);
                     $written = @fwrite($sock, $response . "\n");
                     if ($written === false || $written === 0) {
                         D('WRITE_FAIL connection=' . $connectionId . ' bytes=' . strlen($response));
@@ -604,14 +897,27 @@ function maintainClients(&$clients, &$buffers)
             continue;
         }
 
-        /*
-        Periodic notify disabled for now.
-        New work should be pushed only when refreshTemplate() detects a new template.
-        if (($now - $lastNotify) > $notifyAfter && !empty($sessions[$connectionId]['subscribed'])) {
-            sendCurrentNotify($sock, $connectionId, false);
-            $sessions[$connectionId]['lastNotify'] = $now;
+        // [CC-Stratum-3-187]
+        // Optional diagnostic keepalive. Some proxies/miners appear to close at
+        // ~60 seconds of silence even after a valid handshake. When enabled,
+        // send a repeated mining.notify with clean_jobs=false so the miner sees
+        // server-side activity without invalidating its current work.
+        $periodicNotify = (isset($config['periodicNotify']) && is_array($config['periodicNotify'])) ? $config['periodicNotify'] : [];
+        $periodicNotifyEnabled = !empty($periodicNotify['enabled']);
+        $periodicNotifySeconds = isset($periodicNotify['seconds']) ? max(1, (int)$periodicNotify['seconds']) : 30;
+        $periodicNotifyCleanJobs = !empty($periodicNotify['cleanJobs']);
+
+        if ($periodicNotifyEnabled && !empty($sessions[$connectionId]['subscribed']) && !empty($sessions[$connectionId]['authorized'])) {
+            if ($lastNotify > 0 && ($now - $lastNotify) >= $periodicNotifySeconds) {
+                D('PERIODIC_NOTIFY connection=' . $connectionId .
+                    ' age=' . ($now - $lastNotify) .
+                    ' seconds=' . $periodicNotifySeconds .
+                    ' clean=' . ($periodicNotifyCleanJobs ? 'true' : 'false'));
+                if (sendCurrentNotify($sock, $connectionId, $periodicNotifyCleanJobs)) {
+                    $sessions[$connectionId]['lastNotify'] = $now;
+                }
+            }
         }
-        */
     }
 }
 
@@ -622,6 +928,8 @@ function closeClient($connectionId, &$clients, &$buffers, $reason = 'unknown')
     $now = time();
     $state = sessionLifecycleState($connectionId, $now);
 
+    recordNoSubmitDisconnectEscalation($connectionId, $reason, $now);
+
     if (isset($clients[$connectionId])) {
         @fclose($clients[$connectionId]);
         unset($clients[$connectionId]);
@@ -631,6 +939,142 @@ function closeClient($connectionId, &$clients, &$buffers, $reason = 'unknown')
 
     if (shouldLogConnectionLifecycleState($state)) {
         L('Miner disconnected: ' . $connectionId . ' reason=' . $reason . ' ' . $state);
+    }
+}
+
+
+function recordNoSubmitDisconnectEscalation($connectionId, $reason = 'unknown', $now = null)
+{
+    global $sessions, $workers, $config, $template;
+
+    if ($now === null) {
+        $now = time();
+    }
+
+    if (empty($config['noSubmitDisconnectEscalation']['enabled'])) {
+        return;
+    }
+    if (!isset($sessions[$connectionId])) {
+        return;
+    }
+
+    $s = $sessions[$connectionId];
+    $subscribed = !empty($s['subscribed']);
+    $authorized = !empty($s['authorized']);
+    $notified = !empty($s['handshakeNotifySent']) || !empty($s['lastNotify']);
+    $shares = isset($s['shareCount']) ? (int)$s['shareCount'] : 0;
+
+    // Only learn from real mining sessions that received work and then left
+    // before the first submit. Do not learn from probes or half handshakes.
+    if (!$subscribed || !$authorized || !$notified || $shares > 0) {
+        return;
+    }
+
+    $identity = isset($s['workerIdentity']) && is_array($s['workerIdentity']) ? $s['workerIdentity'] : null;
+    $publicKeyId = ($identity !== null && !empty($identity['valid']) && !empty($identity['publicKeyId'])) ? (string)$identity['publicKeyId'] : '';
+    if ($publicKeyId === '') {
+        return;
+    }
+
+    if (!isset($workers[$publicKeyId]) || !is_array($workers[$publicKeyId])) {
+        $workers[$publicKeyId] = [];
+    }
+
+    $ignoreAfterSubmitSeconds = isset($config['noSubmitDisconnectEscalation']['ignoreNoSubmitAfterWorkerSubmitSeconds'])
+        ? max(0, (int)$config['noSubmitDisconnectEscalation']['ignoreNoSubmitAfterWorkerSubmitSeconds'])
+        : 300;
+    $lastWorkerSubmitTime = isset($workers[$publicKeyId]['lastSubmitTime']) ? (int)$workers[$publicKeyId]['lastSubmitTime'] : 0;
+    if ($ignoreAfterSubmitSeconds > 0 && $lastWorkerSubmitTime > 0 && ($now - $lastWorkerSubmitTime) <= $ignoreAfterSubmitSeconds) {
+        D('NO_SUBMIT_IGNORE_RECENT_SUBMIT worker=' . $publicKeyId .
+            ' reason=' . $reason .
+            ' age=' . ($now - $lastWorkerSubmitTime) .
+            ' ignoreSeconds=' . $ignoreAfterSubmitSeconds .
+            ' diff=' . (isset($s['difficulty']) ? sprintf('%.8f', (float)$s['difficulty']) : '?'));
+        return;
+    }
+
+    $triggerAfter = isset($config['noSubmitDisconnectEscalation']['triggerAfter']) ? max(1, (int)$config['noSubmitDisconnectEscalation']['triggerAfter']) : 5;
+    $factor = isset($config['noSubmitDisconnectEscalation']['factor']) ? max(1.0, (float)$config['noSubmitDisconnectEscalation']['factor']) : 10.0;
+    $maxNetworkFraction = isset($config['noSubmitDisconnectEscalation']['maxNetworkFraction']) ? max(0.0, (float)$config['noSubmitDisconnectEscalation']['maxNetworkFraction']) : 1.0;
+    $bulldozerLimit = isset($config['noSubmitDisconnectEscalation']['bulldozerLimit']) ? max(0.0, (float)$config['noSubmitDisconnectEscalation']['bulldozerLimit']) : 0.0;
+    $firstProbeNetworkFraction = isset($config['noSubmitDisconnectEscalation']['firstProbeNetworkFraction']) ? max(0.0, (float)$config['noSubmitDisconnectEscalation']['firstProbeNetworkFraction']) : 0.25;
+    $coalesceSeconds = isset($config['noSubmitDisconnectEscalation']['coalesceSeconds']) ? max(0, (int)$config['noSubmitDisconnectEscalation']['coalesceSeconds']) : 20;
+    $minEscalationSeconds = isset($config['noSubmitDisconnectEscalation']['minSecondsBetweenEscalations']) ? max(0, (int)$config['noSubmitDisconnectEscalation']['minSecondsBetweenEscalations']) : 60;
+
+    $lastNoSubmitTime = isset($workers[$publicKeyId]['lastNoSubmitDisconnectTime']) ? (int)$workers[$publicKeyId]['lastNoSubmitDisconnectTime'] : 0;
+    $currentCount = isset($workers[$publicKeyId]['noSubmitDisconnects']) ? (int)$workers[$publicKeyId]['noSubmitDisconnects'] : 0;
+    if ($coalesceSeconds > 0 && $lastNoSubmitTime > 0 && ($now - $lastNoSubmitTime) < $coalesceSeconds) {
+        D('NO_SUBMIT_COALESCE worker=' . $publicKeyId .
+            ' disconnects=' . $currentCount .
+            ' reason=' . $reason .
+            ' age=' . ($now - $lastNoSubmitTime) .
+            ' coalesceSeconds=' . $coalesceSeconds);
+        return;
+    }
+
+    $count = $currentCount + 1;
+    $workers[$publicKeyId]['noSubmitDisconnects'] = $count;
+    $workers[$publicKeyId]['lastNoSubmitDisconnectTime'] = $now;
+
+    $currentDiff = isset($s['difficulty']) ? max(0.0, (float)$s['difficulty']) : (isset($config['poolTarget']) ? (float)$config['poolTarget'] : 1.0);
+    $previousAuto = isset($workers[$publicKeyId]['autoStartDifficulty']) ? max(0.0, (float)$workers[$publicKeyId]['autoStartDifficulty']) : 0.0;
+    $base = max($currentDiff, $previousAuto, isset($config['poolTarget']) ? (float)$config['poolTarget'] : 1.0);
+
+    $network = isset($template['networkDifficulty']) ? (float)$template['networkDifficulty'] : 0.0;
+    if ($bulldozerLimit > 0) {
+        $cap = $bulldozerLimit;
+    } else {
+        $cap = $network > 0 && $maxNetworkFraction > 0 ? ($network * $maxNetworkFraction) : (isset($config['vardiff']['maxDifficulty']) ? (float)$config['vardiff']['maxDifficulty'] : 1000000.0);
+    }
+
+    if ($count >= $triggerAfter) {
+        $lastEscalationTime = isset($workers[$publicKeyId]['lastNoSubmitEscalationTime']) ? (int)$workers[$publicKeyId]['lastNoSubmitEscalationTime'] : 0;
+        if ($minEscalationSeconds > 0 && $lastEscalationTime > 0 && ($now - $lastEscalationTime) < $minEscalationSeconds) {
+            D('NO_SUBMIT_ESCALATE_WAIT worker=' . $publicKeyId .
+                ' disconnects=' . $count .
+                ' reason=' . $reason .
+                ' age=' . ($now - $lastEscalationTime) .
+                ' minSeconds=' . $minEscalationSeconds .
+                ' autoStart=' . sprintf('%.8f', $previousAuto));
+            return;
+        }
+
+        if ($cap > 0 && $previousAuto >= $cap && $currentDiff >= $cap) {
+            D('NO_SUBMIT_AT_CAP worker=' . $publicKeyId .
+                ' disconnects=' . $count .
+                ' reason=' . $reason .
+                ' autoStart=' . sprintf('%.8f', $previousAuto) .
+                ' network=' . sprintf('%.8f', $network) .
+                ' bulldozerLimit=' . sprintf('%.8f', $bulldozerLimit));
+            return;
+        }
+
+        if ($previousAuto <= 0 && $network > 0 && $firstProbeNetworkFraction > 0) {
+            $next = $network * $firstProbeNetworkFraction;
+        } else {
+            $next = $base * $factor;
+        }
+        if ($cap > 0 && $next > $cap) {
+            $next = $cap;
+        }
+        $next = clampMinerSuggestedDifficulty($next);
+        $workers[$publicKeyId]['autoStartDifficulty'] = $next;
+        $workers[$publicKeyId]['lastNoSubmitEscalationTime'] = $now;
+        D('NO_SUBMIT_ESCALATE worker=' . $publicKeyId .
+            ' disconnects=' . $count .
+            ' reason=' . $reason .
+            ' currentDiff=' . sprintf('%.8f', $currentDiff) .
+            ' previousAuto=' . sprintf('%.8f', $previousAuto) .
+            ' nextAuto=' . sprintf('%.8f', $next) .
+            ' network=' . sprintf('%.8f', $network) .
+            ' bulldozerLimit=' . sprintf('%.8f', $bulldozerLimit) .
+            ' firstProbeNetworkFraction=' . sprintf('%.8f', $firstProbeNetworkFraction));
+    } else {
+        D('NO_SUBMIT_TRACK worker=' . $publicKeyId .
+            ' disconnects=' . $count .
+            ' triggerAfter=' . $triggerAfter .
+            ' reason=' . $reason .
+            ' diff=' . sprintf('%.8f', $currentDiff));
     }
 }
 
@@ -787,7 +1231,7 @@ function handleSubscribe($connectionId, $request)
         $pending = isset($sessions[$connectionId]['pendingSuggestedDifficulty']) ? (float)$sessions[$connectionId]['pendingSuggestedDifficulty'] : 0.0;
         $honorPreference = !isset($config['vardiff']['honorSuggestDifficulty']) || !empty($config['vardiff']['honorSuggestDifficulty']);
         if ($honorPreference && $pending > 0) {
-            $sessions[$connectionId]['difficulty'] = clampInitialDifficulty($pending);
+            $sessions[$connectionId]['difficulty'] = clampMinerSuggestedDifficulty($pending);
         } else {
             $sessions[$connectionId]['difficulty'] = $config['poolTarget'];
         }
@@ -884,10 +1328,10 @@ function handleAuthorize($connectionId, $request)
     $pending = isset($sessions[$connectionId]['pendingSuggestedDifficulty']) ? (float)$sessions[$connectionId]['pendingSuggestedDifficulty'] : 0.0;
 
     if ($honorPreference && $passwordDiff > 0) {
-        $chosen = clampInitialDifficulty($passwordDiff);
+        $chosen = clampMinerSuggestedDifficulty($passwordDiff);
         $reason = 'passwordDifficulty';
     } elseif ($honorPreference && $pending > 0) {
-        $chosen = clampInitialDifficulty($pending);
+        $chosen = clampMinerSuggestedDifficulty($pending);
         $reason = 'suggestedDifficulty';
     } else {
         $chosen = getInitialDifficultyForWorker($worker, $identity);
@@ -947,10 +1391,13 @@ function handleGetTransactions($connectionId, $request)
 
 function handleExtranonceSubscribe($connectionId, $request)
 {
-    // [CC-Stratum-3-075-01]
+    // [CC-Stratum-3-075-01] / [CC-Stratum-3-108]
     // This server never sends mining.set_extranonce (every TCP connection gets
     // its own extranonce1 at subscribe), so answer false instead of falsely
     // advertising the capability toward proxies that multiplex sessions.
+    // Important: still answer the request. Some proxies disconnect when the
+    // request is ignored, but can continue when they receive result=false.
+    D('EXTRANONCE_SUBSCRIBE connection=' . $connectionId . ' result=false reason=set_extranonce_not_supported');
     return [
         json_encode([
             'id' => isset($request['id']) ? $request['id'] : null,
@@ -1000,7 +1447,7 @@ function handleSuggestDifficulty($connectionId, $request)
         return [$okResponse];
     }
 
-    $chosen = clampInitialDifficulty($requested);
+    $chosen = clampMinerSuggestedDifficulty($requested);
     $current = isset($sessions[$connectionId]['difficulty']) ? (float)$sessions[$connectionId]['difficulty'] : 0.0;
     $sessions[$connectionId]['difficulty'] = $chosen;
     $sessions[$connectionId]['lastDifficultyChange'] = time();
@@ -1101,6 +1548,30 @@ function clampInitialDifficulty($difficulty)
     return $difficulty;
 }
 
+function clampMinerSuggestedDifficulty($difficulty)
+{
+    global $config;
+
+    // [CC-Stratum-3-150]
+    // mining.suggest_difficulty is a miner/proxy preference. Do not apply the
+    // startup/network-awareness cap here: rented rigs and proxies use this to
+    // tell the pool what they can handle. VARDIFF and coreSubmitThrottle remain
+    // responsible for protecting the daemon and chain if reality disagrees.
+    $difficulty = (float)$difficulty;
+
+    $min = isset($config['vardiff']['minDifficulty']) ? (float)$config['vardiff']['minDifficulty'] : 0.0001;
+    $max = isset($config['vardiff']['maxDifficulty']) ? (float)$config['vardiff']['maxDifficulty'] : 1000000.0;
+
+    if ($difficulty < $min) {
+        return $min;
+    }
+    if ($difficulty > $max) {
+        return $max;
+    }
+
+    return $difficulty;
+}
+
 function handleClientGetVersion($connectionId, $request)
 {
     return [
@@ -1141,9 +1612,124 @@ function handleMiningConfigure($connectionId, $request)
     ];
 }
 
-function handleSubmit($connectionId, $request)
+
+function getConfiguredTargetBlockSeconds()
 {
     global $config;
+
+    $candidates = [];
+    if (isset($config['coin']['targetBlockSeconds'])) {
+        $candidates[] = $config['coin']['targetBlockSeconds'];
+    }
+    if (isset($config['coin']['targetBlockTime'])) {
+        $candidates[] = $config['coin']['targetBlockTime'];
+    }
+    if (isset($config['vardiff']['targetBlockSeconds'])) {
+        $candidates[] = $config['vardiff']['targetBlockSeconds'];
+    }
+
+    foreach ($candidates as $value) {
+        if (is_numeric($value) && (int)$value > 0) {
+            return (int)$value;
+        }
+    }
+
+    return 120;
+}
+
+function getAcceptedBlockCooldownSeconds()
+{
+    global $config;
+
+    $cfg = isset($config['coreSubmitThrottle']) && is_array($config['coreSubmitThrottle'])
+        ? $config['coreSubmitThrottle']
+        : [];
+
+    if (array_key_exists('acceptedBlockCooldownSeconds', $cfg)
+        && $cfg['acceptedBlockCooldownSeconds'] !== null
+        && $cfg['acceptedBlockCooldownSeconds'] !== '') {
+        return max(0, (int)$cfg['acceptedBlockCooldownSeconds']);
+    }
+
+    return getConfiguredTargetBlockSeconds();
+}
+
+function getCoreThrottleWorkerKey($connectionId, $worker)
+{
+    $worker = is_string($worker) ? trim($worker) : '';
+    return $worker !== '' ? $worker : ('connection:' . $connectionId);
+}
+
+function getCoreSubmitThrottleDecision($connectionId, $worker, $jobId)
+{
+    global $config, $workers;
+
+    $cfg = isset($config['coreSubmitThrottle']) && is_array($config['coreSubmitThrottle'])
+        ? $config['coreSubmitThrottle']
+        : [];
+
+    if (empty($cfg['enabled'])) {
+        return ['throttle' => false, 'reason' => 'disabled', 'remaining' => 0, 'workerKey' => getCoreThrottleWorkerKey($connectionId, $worker), 'acceptedCooldown' => getAcceptedBlockCooldownSeconds()];
+    }
+
+    $now = time();
+    $workerKey = getCoreThrottleWorkerKey($connectionId, $worker);
+
+    if (!isset($workers[$workerKey]) || !is_array($workers[$workerKey])) {
+        $workers[$workerKey] = ['aggregateCount' => 0, 'sumSubsidy' => 0];
+    }
+
+    $acceptedCooldown = getAcceptedBlockCooldownSeconds();
+    if ($acceptedCooldown > 0 && !empty($workers[$workerKey]['lastAcceptedBlockTime'])) {
+        $age = $now - (int)$workers[$workerKey]['lastAcceptedBlockTime'];
+        if ($age < $acceptedCooldown) {
+            return [
+                'throttle' => true,
+                'reason' => 'acceptedBlockCooldown',
+                'remaining' => $acceptedCooldown - $age,
+                'workerKey' => $workerKey,
+                'acceptedCooldown' => $acceptedCooldown,
+            ];
+        }
+    }
+
+    $minInterval = isset($cfg['minSecondsBetweenCoreSubmits']) ? (int)$cfg['minSecondsBetweenCoreSubmits'] : 10;
+    if ($minInterval > 0 && !empty($workers[$workerKey]['lastCoreSubmitTime'])) {
+        $age = $now - (int)$workers[$workerKey]['lastCoreSubmitTime'];
+        if ($age < $minInterval) {
+            return [
+                'throttle' => true,
+                'reason' => 'coreSubmitCooldown',
+                'remaining' => $minInterval - $age,
+                'workerKey' => $workerKey,
+                'acceptedCooldown' => $acceptedCooldown,
+            ];
+        }
+    }
+
+    return ['throttle' => false, 'reason' => 'allowed', 'remaining' => 0, 'workerKey' => $workerKey, 'acceptedCooldown' => $acceptedCooldown];
+}
+
+function rememberCoreSubmitResult($connectionId, $worker, $classification)
+{
+    global $workers;
+
+    $workerKey = getCoreThrottleWorkerKey($connectionId, $worker);
+    if (!isset($workers[$workerKey]) || !is_array($workers[$workerKey])) {
+        $workers[$workerKey] = ['aggregateCount' => 0, 'sumSubsidy' => 0];
+    }
+
+    $now = time();
+    $workers[$workerKey]['lastCoreSubmitTime'] = $now;
+
+    if ($classification === 'accepted') {
+        $workers[$workerKey]['lastAcceptedBlockTime'] = $now;
+    }
+}
+
+function handleSubmit($connectionId, $request)
+{
+    global $config, $sessions;
     $params = isset($request['params']) ? $request['params'] : [];
 
     if (count($params) < 5) {
@@ -1205,6 +1791,35 @@ function handleSubmit($connectionId, $request)
 
     logHeaderEquivalence($connectionId, $worker, $jobId, $result, $ntime, $nonce);
 
+    $throttle = getCoreSubmitThrottleDecision($connectionId, $worker, $jobId);
+    if (!empty($throttle['throttle'])) {
+        $classification = 'core-throttled';
+        $submit = [
+            'result' => null,
+            'error' => null,
+            'throttled' => true,
+            'reason' => $throttle['reason'],
+        ];
+
+        D('SUBMITBLOCK_THROTTLED connection=' . $connectionId .
+            ' worker=' . $worker .
+            ' workerKey=' . $throttle['workerKey'] .
+            ' job=' . $jobId .
+            ' reason=' . $throttle['reason'] .
+            ' remaining=' . $throttle['remaining'] .
+            ' acceptedCooldown=' . (isset($throttle['acceptedCooldown']) ? $throttle['acceptedCooldown'] : '?') .
+            ' targetBlockSeconds=' . getConfiguredTargetBlockSeconds() .
+            ' submittedJobDiff=' . (isset($sessions[$connectionId]['lastSubmittedJobDifficulty']) ? sprintf('%.8f', $sessions[$connectionId]['lastSubmittedJobDifficulty']) : '?'));
+
+        recordMiningStats($connectionId, $worker, $jobId, $result, $submit, $classification, $ntime, $nonce);
+
+        return array_merge([json_encode([
+            'id' => isset($request['id']) ? $request['id'] : null,
+            'result' => true,
+            'error' => null,
+        ])], $difficultyResponses);
+    }
+
     initializeCorePrecheckLogs();
     $corePrecheck = corePrecheckBlock($result, $connectionId, $worker, $jobId);
 
@@ -1215,6 +1830,7 @@ function handleSubmit($connectionId, $request)
 
     $submit = submitBlock($result['blockHex']);
     $classification = classifySubmitBlockResult($submit);
+    rememberCoreSubmitResult($connectionId, $worker, $classification);
 
     coreTraceLine(date('Y-m-d H:i:s') .
         ' PRECHECK_SUBMITBLOCK_DONE connection=' . $connectionId .
@@ -1353,11 +1969,15 @@ function getInitialDifficultyForWorker($worker, $identity = null)
     $hasRemembered = ($isValidWorker && isset($workers[$publicKeyId]['difficulty']));
     $remembered = $hasRemembered ? (float)$workers[$publicKeyId]['difficulty'] : 0.0;
     $relieved = $hasRemembered ? ($remembered / $reliefFactor) : 0.0;
+    $autoStart = ($isValidWorker && isset($workers[$publicKeyId]['autoStartDifficulty'])) ? (float)$workers[$publicKeyId]['autoStartDifficulty'] : 0.0;
     $chosen = $base;
     $reason = 'base';
 
     if (!$isValidWorker) {
         $reason = 'invalidWorker';
+    } elseif ($autoStart > 0 && (!$hasRemembered || $autoStart > $relieved)) {
+        $chosen = $autoStart;
+        $reason = 'noSubmitAutoStart';
     } elseif (!$hasRemembered) {
         $reason = 'noRememberedDifficulty';
     } elseif ($relieved < $base) {
@@ -1373,11 +1993,41 @@ function getInitialDifficultyForWorker($worker, $identity = null)
         ' remembered=' . sprintf('%.8f', $remembered) .
         ' reliefFactor=' . sprintf('%.8f', $reliefFactor) .
         ' relieved=' . sprintf('%.8f', $relieved) .
+        ' autoStart=' . sprintf('%.8f', $autoStart) .
         ' base=' . sprintf('%.8f', $base) .
         ' chosen=' . sprintf('%.8f', $chosen) .
         ' reason=' . $reason);
 
     return $chosen;
+}
+
+
+function resetNoSubmitDisconnectEscalationOnSubmit($connectionId)
+{
+    global $sessions, $workers;
+
+    if (!isset($sessions[$connectionId]['workerIdentity']) || !is_array($sessions[$connectionId]['workerIdentity'])) {
+        return;
+    }
+    $identity = $sessions[$connectionId]['workerIdentity'];
+    if (empty($identity['valid']) || empty($identity['publicKeyId'])) {
+        return;
+    }
+    $publicKeyId = (string)$identity['publicKeyId'];
+    if (!isset($workers[$publicKeyId]) || !is_array($workers[$publicKeyId])) {
+        return;
+    }
+
+    $workers[$publicKeyId]['lastSubmitTime'] = time();
+
+    if (!empty($workers[$publicKeyId]['noSubmitDisconnects']) || !empty($workers[$publicKeyId]['autoStartDifficulty'])) {
+        D('NO_SUBMIT_RESET worker=' . $publicKeyId .
+            ' disconnects=' . (isset($workers[$publicKeyId]['noSubmitDisconnects']) ? (int)$workers[$publicKeyId]['noSubmitDisconnects'] : 0) .
+            ' autoStart=' . (isset($workers[$publicKeyId]['autoStartDifficulty']) ? sprintf('%.8f', (float)$workers[$publicKeyId]['autoStartDifficulty']) : '0.00000000'));
+    }
+
+    $workers[$publicKeyId]['noSubmitDisconnects'] = 0;
+    $workers[$publicKeyId]['autoStartDifficulty'] = 0.0;
 }
 
 function updateVardiffOnSubmit($connectionId)
@@ -1392,6 +2042,7 @@ function updateVardiffOnSubmit($connectionId)
     $responses = [];
 
     $sessions[$connectionId]['shareCount']++;
+    resetNoSubmitDisconnectEscalationOnSubmit($connectionId);
 
     $current = isset($sessions[$connectionId]['difficulty']) ? $sessions[$connectionId]['difficulty'] : $config['poolTarget'];
     $new = $current;
@@ -1543,7 +2194,7 @@ function buildConnectionJob($connectionId, $jobId = '')
     }
 
     $job['connectionId'] = $connectionId;
-    $job['worker'] = $worker;
+    $job['worker'] = isset($GLOBALS['sessions'][$connectionId]['worker']) ? $GLOBALS['sessions'][$connectionId]['worker'] : '';
     $job['rpcPrev'] = isset($template['raw']['previousblockhash']) ? strtolower($template['raw']['previousblockhash']) : '';
     $job['stratumPrev'] = isset($job['prevhash']) ? strtolower($job['prevhash']) : '';
 
@@ -3292,10 +3943,12 @@ function initWorkerIdentity($connectionId, $worker)
 
     $sessions[$connectionId]['workerIdentity'] = $identity;
 
+    $diag = $valid ? '' : addressDecodeDiagnostic($worker);
     D('WORKER_IDENTITY connection=' . $connectionId .
         ' worker=' . $worker .
         ' valid=' . ($valid ? 'yes' : 'no') .
-        ' publicKeyId=' . ($identity['publicKeyId'] !== '' ? $identity['publicKeyId'] : '-'));
+        ' publicKeyId=' . ($identity['publicKeyId'] !== '' ? $identity['publicKeyId'] : '-') .
+        ($diag !== '' ? ' diagnostic=' . $diag : ''));
 
     return $identity;
 }
@@ -3402,7 +4055,49 @@ function getRewardScriptPubKeyForWorker($worker)
         return $script;
     }
 
-    return getRewardScriptPubKey();
+    $fallback = getRewardScriptPubKey();
+    if ($fallback === '') {
+        L('WORKER_REWARD_UNUSABLE worker=' . $worker .
+            ' diagnostic=' . addressDecodeDiagnostic($worker) .
+            ' fallback=no');
+    }
+
+    return $fallback;
+}
+
+function addressDecodeDiagnostic($address)
+{
+    global $config;
+
+    if (!is_string($address) || $address === '') {
+        return 'empty_address';
+    }
+
+    $decoded = decodeBase58Check($address);
+    if ($decoded === false) {
+        return 'base58check_failed';
+    }
+
+    if (strlen($decoded) != 21) {
+        return 'payload_len_' . strlen($decoded);
+    }
+
+    $version = ord($decoded[0]);
+    $versions = isset($config['coin']['addressVersions']) && is_array($config['coin']['addressVersions'])
+        ? $config['coin']['addressVersions']
+        : [];
+
+    if (array_key_exists('p2pkh', $versions) || array_key_exists('p2sh', $versions)) {
+        $p2pkhVersions = isset($versions['p2pkh']) && is_array($versions['p2pkh']) ? array_map('intval', $versions['p2pkh']) : [];
+        $p2shVersions = isset($versions['p2sh']) && is_array($versions['p2sh']) ? array_map('intval', $versions['p2sh']) : [];
+    } else {
+        $p2pkhVersions = array_map('intval', $versions);
+        $p2shVersions = [];
+    }
+
+    return 'version=' . $version .
+        ' configuredP2PKH=' . implode(',', $p2pkhVersions) .
+        ' configuredP2SH=' . implode(',', $p2shVersions);
 }
 
 function addressToScriptPubKey($address)
