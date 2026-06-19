@@ -40,22 +40,6 @@ $config['coins']['boli'] = [
         'acceptedBlockCooldownSeconds' => 10 * 60,  // Effectively limits block-interval
     ],    
 
-    'noSubmitDisconnectEscalation' => [ 
-        'enabled' => true,
-        'triggerAfter' => 2,
-        'firstProbeNetworkFraction' => 0.25,
-        'factor' => 10,
-        'maxNetworkFraction' => 1.0,
-        'bulldozerLimit' => 20000,
-        'coalesceSeconds' => 20, // When multiple workers origin from the same id but different connections
-        'minSecondsBetweenEscalations' => 60,
-        'ignoreNoSubmitAfterWorkerSubmitSeconds' => 300,
-    ],
-
-    'noSubmitDisconnectEscalation' => [
-        'enabled' => false,   // disables disconnections when no submits appear (triggerAfter)
-    ],
-
     'periodicNotify' => [
         'enabled' => true,
         'seconds' => 30,
