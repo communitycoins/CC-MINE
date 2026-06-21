@@ -1,175 +1,195 @@
+> **Canonical source:** https://git.communitycoins.org/CC-MINE
+> Mirrors (GitLab/GitHub) may be read-only and may lag behind.
+
 # CC-MINE
 
-Mining enforcement and Stratum replacement for POW communitycoins
+**CC-MINE** is a lightweight mining gateway for CommunityCoins and other small UTXO-based blockchains. It is built from scratch in PHP and speaks enough of the Stratum mining protocol to work with common miners, mining proxies and rental-hash services, while keeping the actual block-validation authority inside the coin daemon.
 
-## CC-MINE: What Happens When Growth is not the main Issue surrounding a blockchain?
+The project is designed for small chains that need access to modern hash power without giving that hash power uncontrolled influence over the chain. It is not a traditional multi-user payout pool. It is closer to a solo-mining Stratum bridge with operational safety controls.
 
-Most cryptocurrency discussions revolve around growth.
-More users. More miners. More transactions. More hashpower.
-But what if your challenge is the exact opposite?
-What if your blockchain is not indended to become the next Bitcoin?
-What if your challenge is simply to survive?
-That is the reality faced by many community-driven cryptocurrencies today. Not because their
-technology has failed, but because the ecosystem around them has quietly diminished.
-The uncomfortable truth is that a blockchain can remain technically functional long after the economic
-assumptions on which it was built have stopped being true. Untill that point in time when mankind is ready for them.
+## Motivation
 
-## The Hidden Dependency Nobody Talks About
+Many smaller Proof-of-Work blockchains have compatible mining algorithms but fragile network conditions. A single rented rig can be useful for restoring chain movement or lowering difficulty, but it can also overwhelm the daemon or produce blocks too aggressively for the surrounding network.
 
-When Bitcoin mining pools emerged, they solved a real problem.
-Individual miners could no longer compete against industrial-scale operations. By pooling their
-resources, participants received smaller but predictable rewards.
-Over time, an entire infrastructure stack grew around this model:
-- Pool software
-- Share accounting
-- Reward databases
-- Payout engines
-- Wallet daemons
-- Mining dashboards
-- Stratum servers
-For Bitcoin, this evolution made sense.
-For a small blockchain, it can become a liability.
-Many community coins today still depend on software stacks designed a decade ago. Some of these
-systems run on aging Linux distributions. Others rely on abandoned libraries. In some cases, nobody
-still active in the project fully understands the entire deployment process.
-The pool continues to operate, but it has become a cathedral nobody dares to renovate.
-The risk is not an attacker. The risk is entropy.
+CC-MINE was created to explore a more conservative model: let miners use the familiar Stratum protocol, but let the coin daemon remain the source of truth and add explicit controls between miner shares and `submitblock()`.
 
-When Mining Hardware Becomes the Enemy
+A longer motivation article is published on Medium:https://medium.com/@communitycoins/the-return-to-bitcoins-original-promise-d6178bf98cb4
 
-The situation becomes even more complicated when mining hardware evolves faster than the
-blockchain itself.
-Consider Bolivarcoin.
-Its X11 mining ecosystem inherited hardware originally designed for larger networks such as Dash. The
-result is an enormous mismatch between the needs of the blockchain and the capabilities of available
-miners.
-A hobby miner operating at a few gigahashes per second cannot meaningfully compete with a machine
-capable of terahashes.
-The larger miner is not behaving maliciously.
-The hardware is simply too powerful.
-Difficulty rises rapidly.
-Smaller participants disappear.
-The network remains alive, but participation becomes increasingly concentrated.
-The irony is that the very security mechanism designed to protect the blockchain starts reducing the
-number of people who can realistically contribute to it.
+## What CC-MINE is
 
-## The Wrong Question
-Most projects respond by asking: 
-"How do we attract more hashpower?"
+CC-MINE is:
 
-But for small blockchains, that is often the wrong question.
-The more important question is:
-"How do we reduce the number of ways the blockchain can die?"
-This changes everything.
-Instead of optimizing for scale, we begin optimizing for survivability.
-The objective becomes maintaining a functioning ecosystem with:
-- Few developers
-- Few miners
-- Few servers
-- Limited budgets
+- a PHP-based Stratum-compatible mining server;
+- a solo-mining bridge to a coin Core daemon;
+- a block-construction and `submitblock()` gateway;
+- a practical tool for CommunityCoins-style UTXO chains;
+- intentionally simple enough to audit, fork and adapt per coin.
 
-That requires a different architecture.
+CC-MINE is not:
 
-## The CC-MINE Experiment
+- a full public mining pool with account balances and payout accounting;
+- a share-payment engine;
+- a replacement for the coin daemon’s consensus checks;
+- a local Proof-of-Work hash validator.
 
-CC-MINE started as an attempt to solve a practical problem.
-The existing mining infrastructure was becoming difficult to maintain.
-The original goal was simple:
-Replace aging pool software with something smaller, simpler, and easier to understand.
-The result became something unexpected.
-Traditional pool software performs many tasks:
-- Share validation
-- Share accounting
-- Reward calculation
-- Payout management
-- Wallet administration
+The daemon validates blocks. CC-MINE builds candidate blocks, serves Stratum work, receives `mining.submit`, reconstructs the block and submits it to Core.
 
-CC-MINE removes almost all of them.
-Instead, responsibilities are separated.
-Core software remains responsible for:
+## Stratum compatibility
 
-- Consensus validation
-- Proof-of-work validation
-- Blockchain validation
+CC-MINE implements the parts of Stratum that are needed for practical mining:
 
-CC-MINE becomes responsible for:
-- Miner coordination
-- Template distribution
-- Difficulty management
-- Anti-spike controls
-- Direct reward construction
-- Block submission
+- `mining.subscribe`
+- `mining.authorize`
+- `mining.submit`
+- `mining.suggest_difficulty`
+- `mining.configure` with unsupported extensions returned as `false`
+- `mining.extranonce.subscribe` returned as `false`
+- `mining.set_difficulty`
+- `mining.notify`
 
-The distinction sounds subtle. It is not.
+Miner-preferred difficulty can also be supplied through the authorize password using common rental/proxy conventions such as:
 
-## The Breakthrough
-The turning point came during testing.
-Historically, mining software validates proof-of-work shares itself. This requires algorithm-specific
-implementations and creates maintenance complexity for every supported coin.
+```text
+x;d=4482
+d=4482
+x;diff=4482
+```
 
-During development, a simple question emerged:
-Why is the mining gateway validating proof-of-work at all?
-The blockchain core already performs that validation.
-After reconstructing a candidate block, CC-MINE began submitting it directly to Core using
-submitblock().
+## Where CC-MINE differs from a standard pool
 
-The result was unexpectedly elegant.
-Core classified the submitted block as:
-- high-hash
-- Not accepted.
-- Not rejected.
+### Solo-mining orientation
 
-Simply a valid block candidate whose proof-of-work did not meet network difficulty.
-That single response proved something important.
-- The block was correctly serialized.
-- The coinbase transaction was valid.
-- The Merkle root was correct.
-- The block header was correct.
-- The proof-of-work simply wasn't good enough.
+CC-MINE does not maintain user balances or distribute rewards. Blocks are built for a configured reward address or script. If the daemon accepts a block, the reward belongs to the configured destination in `conf.php`.
 
-Exactly as expected.
-At that moment, an entire category of mining software complexity disappeared.
+### Core remains the validation authority
 
-## Back to Solo Mining
-An interesting side effect emerged.
+CC-MINE does not perform algorithm-specific local hashing to decide whether a block is valid. The server reconstructs the block and calls the daemon’s `submitblock()` RPC. Core decides whether the block is accepted, stale, duplicate or invalid.
 
-Traditional pools exist largely to aggregate rewards. CC-MINE takes a different approach.
-Instead of maintaining payout databases and reward ledgers, the miner's destination is embedded
-directly into the coinbase transaction.
-If a block is found, the reward goes directly to the miner.
-- No payout process.
-- No pool wallet.
-- No accounting database.
-- No delayed payments.
+### Big-miner throttling
 
-In effect, the architecture reintroduces solo mining.
-At first glance this appears to be a disadvantage.
-Yet it also removes one of the largest sources of centralization within small blockchain ecosystems.
+Large rented miners can submit block candidates far faster than a small chain should accept. CC-MINE therefore supports Core-submit throttling:
 
-## OERUShield and Participation
-This is where another experiment enters the picture.
-OERUShield explores the idea that not all mining participation should be valued equally.
-A network may benefit more from miners who contribute consistently than from miners who briefly
-arrive with overwhelming hashpower.
-Under such a model, stability and participation become valuable properties.
-The objective is not to replace proof-of-work.
-The objective is to create incentives that favor sustainable participation over opportunistic dominance.
-Whether such systems ultimately succeed remains to be seen.
-But they are attempts to solve a problem that traditional mining economics never anticipated.
+- minimum time between `submitblock()` attempts;
+- cooldown after an accepted block;
+- per-worker cooldown tracking;
+- miner-facing success responses for throttled high-hash submits, so proxies do not immediately mark the pool as broken.
 
-## Survival as a Design Goal
-Bitcoin optimizes for scale.
-That is entirely reasonable.
+This lets a large miner keep working while CC-MINE limits how aggressively blocks are pushed into the daemon and the wider network.
 
-Bitcoin possesses the largest mining ecosystem in the world.
-Small community blockchains operate under different constraints.
-Their challenge is not scaling to millions of users.
-Their challenge is remaining operational at all.
-Viewed through that lens, projects such as lightweight SPV infrastructure, decentralized relay networks,
-OERUShield, and CC-MINE are not separate initiatives.
-They are different answers to the same question:
-How can a blockchain survive when the world around it is small by definition?
-The answer may not be more complexity.
-It may be less.
-And sometimes survival begins by removing infrastructure rather than adding it.
+### Periodic notify keepalive
 
+Some miners and rental proxies close a connection if the server is silent for too long, even when the current job is still valid. CC-MINE supports optional periodic `mining.notify` messages with `clean_jobs=false` to keep the Stratum dialogue alive without forcing a chain reset.
+
+This has proven important for some MRR/GodMiner-style X11 rentals.
+
+### Optional VARDIFF
+
+CC-MINE supports VARDIFF, but it is optional. For rental-hash testing it can be cleaner to use a fixed difficulty supplied by the renter, for example `d=4482`, and disable VARDIFF.
+
+VARDIFF is useful when miners do not provide a suitable difficulty or when CC-MINE should adapt share frequency automatically.
+
+## Coin-specific configuration
+
+Coin-specific settings belong in `conf.php`, not in the generic CC-MINE source file. The usual pattern is:
+
+```php
+<?php
+$config['meta']['coin'] = 'boli';
+
+$config['coins']['boli'] = [
+    'name' => 'bolivarcoin',
+    'symbol' => 'BOLI',
+
+    'rpcHost' => '127.0.0.1',
+    'rpcPort' => 3891,
+    'rpcUser' => 'ccuser',
+    'rpcPassword' => 'ccpass',
+
+    'stratumPort' => 3894,
+
+    'poolRewardAddress' => 'yourRewardAddressHere',
+    'rewardScriptPubKey' => '',
+    'coinbaseTag' => 'https://communitycoins.org/CC-MINE|',
+
+    'addressVersions' => [
+        'p2pkh' => [85],
+        'p2sh' => [],
+    ],
+
+    'algo' => 'x11',
+    'targetBlockSeconds' => 3 * 60,
+
+    'periodicNotify' => [
+        'enabled' => true,
+        'seconds' => 30,
+        'cleanJobs' => false,
+    ],
+
+    'vardiff' => [
+        'enabled' => true,
+    ],
+
+    'coreSubmitThrottle' => [
+        'enabled' => true,
+        'minSecondsBetweenCoreSubmits' => 10,
+        'acceptedBlockCooldownSeconds' => 2 * 60, 
+    ],
+];
+```
+
+Important coin-specific settings include:
+
+- daemon RPC host, port, user and password;
+- Stratum listen port;
+- reward address or raw reward script;
+- address-version bytes for local Base58 decoding;
+- coinbase tag;
+- target block spacing;
+- VARDIFF policy;
+- periodic notify policy;
+- Core submit throttling policy.
+
+## Running
+
+Start the coin daemon first and make sure RPC is reachable. Then start CC-MINE directly:
+
+```bash
+php src/CC_MINE.php
+```
+
+The server performs startup checks, verifies daemon synchronization, obtains an initial block template and then starts accepting Stratum connections.
+
+## Logs and monitoring
+
+CC-MINE writes operational logs under `logs/`. The most useful files are:
+
+- `stratum.log` — connection lifecycle and general server events;
+- `stratumDebug.log` — detailed Stratum/debug output when enabled;
+- `mining_stats.log` — interval summaries for submits, accepted blocks and estimated hashrate;
+- `mining_events.log` — non-summary mining events;
+- `achievements.log` — accepted blocks and important block-finding events.
+
+For normal monitoring, the important signals are:
+
+- `SUMMARY` interval lines;
+- `SUBMIT ok`;
+- `SUBMITBLOCK classification=accepted`;
+- `SUBMITBLOCK_THROTTLED`;
+- `PERIODIC_NOTIFY`;
+- disconnect reasons such as `read_eof`;
+- accepted-block entries in `achievements.log`.
+
+## Operational notes
+
+- Keep the coin daemon RPC interface private.
+- Do not expose RPC credentials in the repository.
+- Treat high-rental-hash experiments carefully on small chains.
+- Use Core submit throttling when a miner is much larger than the normal network.
+- Use periodic notify when a miner or proxy disconnects after a fixed period of server silence.
+- Use fixed password difficulty for rental tests when VARDIFF causes confusing feedback in the rental dashboard.
+
+## Project status
+
+CC-MINE is experimental but functional. It has been used to connect Stratum miners, reconstruct submitted work, submit blocks to Core and throttle large miners on a small-chain setup.
+
+The code is intentionally kept compact and explicit. The priority is auditability and operational control, not feature completeness as a public mining pool.
