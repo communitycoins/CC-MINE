@@ -1,4 +1,4 @@
-> **Canonical source:** https://git.communitycoins.org/CC-MINE
+> **Canonical source:** https://git.communitycoins.org/Communitycoins.Rooty/CC-MINE  
 > Mirrors (GitLab/GitHub) may be read-only and may lag behind.
 
 # CC-MINE
@@ -13,7 +13,7 @@ Many smaller Proof-of-Work blockchains have compatible mining algorithms but fra
 
 CC-MINE was created to explore a more conservative model: let miners use the familiar Stratum protocol, but let the coin daemon remain the source of truth and add explicit controls between miner shares and `submitblock()`.
 
-A longer motivation article is published on Medium:https://medium.com/@communitycoins/the-return-to-bitcoins-original-promise-d6178bf98cb4
+A longer motivation article is published on [Medium](https://medium.com/@communitycoins/the-return-to-bitcoins-original-promise-d6178bf98cb4)
 
 ## What CC-MINE is
 
