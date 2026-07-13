@@ -33,14 +33,14 @@ $config['coins']['efl'] = [
     // RPC daemon endpoint for this coin.
     'rpcHost' => '127.0.0.1',
     'rpcPort' => 21015, 
-    'rpcUser' => 'ccuser1',
-    'rpcPassword' => 'ccpass1',
+    'rpcUser' => '',
+    'rpcPassword' => '',
 
-    // Stratum listener for this coin.
+    // Stratum listener for this coin. Make sure this is accessable or change it
     'stratumPort' => 11016,
 
     // Coinbase/reward handling.
-    'poolRewardAddress' => 'LftmXnJzGa4FtFiyJT5eURTm3HEtzW2BCM',
+    'poolRewardAddress' => 'LftmXnJzGa4FtFiyJT5eURTm3HEtzW2BCM', 
     'rewardScriptPubKey' => '',
     'coinbaseTag' => 'https://communitycoins.org/CC-MINE|',
 
