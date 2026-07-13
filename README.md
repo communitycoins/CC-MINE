@@ -102,10 +102,10 @@ $config['coins']['boli'] = [
 
     'rpcHost' => '127.0.0.1',
     'rpcPort' => 3891,
-    'rpcUser' => 'ccuser',
-    'rpcPassword' => 'ccpass',
+    'rpcUser' => '',
+    'rpcPassword' => '',
 
-    'stratumPort' => 3894,
+    'stratumPort' => 3894,  // make sure your firewall allows that port 
 
     'poolRewardAddress' => 'yourRewardAddressHere',
     'rewardScriptPubKey' => '',
@@ -151,14 +151,25 @@ Important coin-specific settings include:
 
 ## Running
 
-Start the coin daemon first and make sure RPC is reachable. Then start CC-MINE.php and CC-MINE-monitor.php directly for example each in its own screen session:
+Make sure you correctly configured conf.php especially
+
+```
+    'rpcPort' => 00000, 
+    'rpcUser' => '',
+    'rpcPassword' => '',
+
+    // Stratum listen-port for this coin. Make sure it is not protected by your firewall or change it
+    'stratumPort' => 00000,
+```
+
+Start the coin daemon first and make sure RPC is reachable. Then start CC-MINE.php and CC-MINE-monitor.php directly for example each in its own screen session (screen -S cc-mine-boli / cc-mine-monotor-boli) :
 
 ```bash
-php src/CC-MINE.php
+php CC-MINE.php
 ```
 
 ```bash
-php src/CC-MINE-monitor.php
+php CC-MINE-monitor.php
 ```
 
 CC-Mine creates a log-directory and CC-MINE-monitor creates a monitor-director. 
