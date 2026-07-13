@@ -151,12 +151,18 @@ Important coin-specific settings include:
 
 ## Running
 
-Start the coin daemon first and make sure RPC is reachable. Then start CC-MINE directly:
+Start the coin daemon first and make sure RPC is reachable. Then start CC-MINE.php and CC-MINE-monitor.php directly for example each in its own screen session:
 
 ```bash
-php src/CC_MINE.php
+php src/CC-MINE.php
 ```
 
+```bash
+php src/CC-MINE-monitor.php
+```
+
+CC-Mine creates a log-directory and CC-MINE-monitor creates a monitor-director. 
+In the public internet directory you need to create a symbolic linked directory "monitor" that points to that monitor-directory. 
 The server performs startup checks, verifies daemon synchronization, obtains an initial block template and then starts accepting Stratum connections.
 
 ## Logs and monitoring
