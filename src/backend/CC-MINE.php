@@ -1,11 +1,11 @@
 <?php
-/* [CC-Stratum-3-256]
+/* [CC-Stratum-3-259]
 CommunityCoins CC-MINE PHP server
-Summary: restores per-worker accepted-block pacing for new prevhash work while keeping already-accepted prevhash submits stale/drop only.
+Summary: keeps the 257 jobmap lifetime fix and removes unnecessary jobId string casts.
 Full changelog moved to CC-MINE-HISTORY.md.
 */
-define('CC_STRATUM_VERSION', 'CC-Stratum-3-256');
-define('CC_STRATUM_VERSION_SUMMARY', 'Restores per-worker accepted-block pacing without re-queueing stale same-prevhash submits.');
+define('CC_STRATUM_VERSION', 'CC-Stratum-3-259');
+define('CC_STRATUM_VERSION_SUMMARY', 'Keeps the 257 jobmap lifetime fix and removes unnecessary jobId string casts.');
 
 $config = [
     // Required / identity defaults. conf.php normally supplies real coin/RPC/reward values.
@@ -3152,11 +3152,39 @@ function updateVardiffOnSubmit($connectionId, $submittedJobId = '', $submittedJo
     return $responses;
 }
 
+function getJobMapRpcPrevFromTemplate($activeTemplate) {
+    if (!is_array($activeTemplate)) {return '';}
+    if (!empty($activeTemplate['rpcPrevhash'])) {return strtolower((string)$activeTemplate['rpcPrevhash']);}
+    if (!empty($activeTemplate['rpcPrev'])) {return strtolower((string)$activeTemplate['rpcPrev']);}
+    if (!empty($activeTemplate['raw']['previousblockhash'])) {return strtolower((string)$activeTemplate['raw']['previousblockhash']);}
+    return '';
+}
+
+function getJobMapRpcPrevFromJob($job) {
+    if (!is_array($job)) {return '';}
+    if (!empty($job['rpcPrev'])) {return strtolower((string)$job['rpcPrev']);}
+    if (!empty($job['rpcPrevhash'])) {return strtolower((string)$job['rpcPrevhash']);}
+    if (!empty($job['raw']['previousblockhash'])) {return strtolower((string)$job['raw']['previousblockhash']);}
+    return '';
+}
+
 function rememberJob($job) {
     global $jobs;
     if (!is_array($job) || empty($job['jobId'])) {return false;}
-    if (empty($job['createdAt'])) {$job['createdAt'] = time();}
-    $jobs[(string)$job['jobId']] = $job;
+
+    // A connection job is created from the current block template, but it is
+    // issued later.  Do not keep the template creation time here: notify-time
+    // age purging must measure the lifetime of the miner-visible job itself.
+    $job['createdAt'] = time();
+
+    $jobId = $job['jobId'];
+    $jobs[$jobId] = $job;
+    $rpcPrev = getJobMapRpcPrevFromJob($job);
+    logDebug('JOBMAP_ADD job=' . $jobId .
+        ' connection=' . (isset($job['connectionId']) ? (int)$job['connectionId'] : '-') .
+        ' worker=' . (!empty($job['worker']) ? $job['worker'] : '-') .
+        ' rpcPrev=' . ($rpcPrev !== '' ? $rpcPrev : '-') .
+        ' size=' . count($jobs));
     return true;
 }
 
@@ -3166,21 +3194,35 @@ function purgeJobMapForTemplate($activeTemplate = null) {
 
     $now = time();
     $maxAge = isset($config['closeAfter']) ? max(600, (int)$config['closeAfter']) : 7200;
-    $activeRpcPrev = '';
-    if (is_array($activeTemplate)) {
-        $activeRpcPrev = !empty($activeTemplate['rpcPrevhash']) ? strtolower((string)$activeTemplate['rpcPrevhash']) : (!empty($activeTemplate['rpcPrev']) ? strtolower((string)$activeTemplate['rpcPrev']) : '');
-    }
+    $activeRpcPrev = getJobMapRpcPrevFromTemplate($activeTemplate);
 
     $removed = 0;
+    $removedOld = 0;
+    $removedPrev = 0;
     foreach ($jobs as $jobId => $job) {
         $jobCreatedAt = isset($job['createdAt']) ? (int)$job['createdAt'] : 0;
-        $jobRpcPrev = !empty($job['rpcPrev']) ? strtolower((string)$job['rpcPrev']) : (!empty($job['rpcPrevhash']) ? strtolower((string)$job['rpcPrevhash']) : '');
+        $jobRpcPrev = getJobMapRpcPrevFromJob($job);
         $tooOld = ($jobCreatedAt > 0 && ($now - $jobCreatedAt) > $maxAge);
+
+        // Only purge by previous-hash when the active RPC previous hash is
+        // known.  If it is unknown, age-based cleanup is still safe, but a
+        // prevhash purge would risk deleting valid miner-visible jobs.
         $wrongPrev = ($activeRpcPrev !== '' && $jobRpcPrev !== '' && $jobRpcPrev !== $activeRpcPrev);
-        if ($tooOld || $wrongPrev) {unset($jobs[$jobId]); $removed++;}
+
+        if ($tooOld || $wrongPrev) {
+            unset($jobs[$jobId]);
+            $removed++;
+            if ($tooOld) {$removedOld++;}
+            if ($wrongPrev) {$removedPrev++;}
+        }
     }
     if ($removed > 0) {
-        logDebug('JOBMAP_PURGE removed=' . $removed . ' remaining=' . count($jobs) . ' activeRpcPrev=' . ($activeRpcPrev !== '' ? $activeRpcPrev : '-') . ' maxAge=' . $maxAge);
+        logDebug('JOBMAP_PURGE removed=' . $removed .
+            ' old=' . $removedOld .
+            ' wrongPrev=' . $removedPrev .
+            ' remaining=' . count($jobs) .
+            ' activeRpcPrev=' . ($activeRpcPrev !== '' ? $activeRpcPrev : '-') .
+            ' maxAge=' . $maxAge);
     }
 }
 
@@ -3320,8 +3362,8 @@ function makeCurrentNotify($connectionId, $cleanJobs) {
         ? (float)$notifySession['difficulty']
         : getConfiguredPoolTarget();
 
+    purgeJobMapForTemplate($template);
     rememberJob($job);
-    purgeJobMapForTemplate(null);
     if (isset($GLOBALS['sessions'][$connectionId])) {
         $GLOBALS['sessions'][$connectionId]['lastIssuedJobId'] = $job['jobId'];
         $GLOBALS['sessions'][$connectionId]['lastFreshJobTime'] = time();
@@ -4260,7 +4302,6 @@ function checkSubmitParams($connectionId, $worker, $jobId, $extranonce2, $ntime,
     if (!is_string($jobId) && !is_int($jobId)) {
         return ['valid' => false, 'reason' => 'badJobId'];
     }
-    $jobId = (string)$jobId;
 
     $job = null;
     $jobLookupReason = '';
