@@ -1,50 +1,30 @@
 <?php
-/* [CC-MINE-dashboard-010 RC2b]
+/* [CC-MINE-dashboard-010 RC2n]
 Dashboard shell for CC-MINE-monitor.php fragments.
-In production the name would be index.php which resolves automaticaly, such that users don't need to type the filename
 
 Changes:
-- [CC-MINE-dashboard-010 RC2b] Enforces one canonical vocabulary, removes legacy config fallbacks and help-file indirection, and binds Throttle queue directly to overall_throttle_queue.
-- [CC-MINE-dashboard-010 RC2a] Fixes generated JavaScript when translated language labels use non-UTF-8 files; language labels now come directly from stable directory keys.
-- [CC-MINE-dashboard-010 RC2] Simplified release candidate: conf.php is the only operator configuration, English Markdown is canonical, translated files keep the same tags, and menu/visibility logic is explicit in this PHP file.
-- [CC-MINE-dashboard-008] Adds language-aware manual loading from languages/<language>/CC-MINE-dashboard.md, a language menu, and optional dashboard label translation via manual heading titles.
-- [CC-MINE-dashboard-007] Converts monitor-provided unix timestamps to each
-  visitor's browser-local time.
-- [CC-MINE-dashboard-006] Polishes wording/mobile header/status/footer buttons.
-  The timer is two-line and calmer; CommunityCoins branding hides on small
-  screens; footer has Learn More and Source links.
-- [CC-MINE-dashboard-005] Polishes header/status/menu/modal, uses a stable
-  CC-MINE-dashboard.md manual URL, adds miner instructions, and interpolates
-  coin/host/port/algorithm placeholders in help text.
-- [CC-MINE-dashboard-004] Adds PNG hamburger support, larger coin/rooty header logos,
-  smaller update status, sticky table headers, and markdown-backed help dialogs for
-  clickable section titles and table labels.
-- [CC-MINE-dashboard-003] Adds sticky header, hamburger navigation, coin name/logo/link
-  from conf.php when available, CommunityCoins/rooty branding, optional Lottie footer,
-  six-section layout reorganization, and calmer update-status highlighting.
-- [CC-MINE-dashboard-002] Adds version marker, six dashboard panels, brighter
-  presentation, and lightweight refresh via monitor/state.check before fetching
-  state.json or changed fragments.
-- [CC-MINE-dashboard-001] Initial shell for four monitor fragments.
+- [CC-MINE-dashboard-010 RC2n] Loads worker static data once at dashboard startup: names, firstSeenAt and full messages.
+- [CC-MINE-dashboard-010 RC2m] Loads full worker messages once at dashboard startup; workers.html carries only message keys and short hints.
+- [CC-MINE-dashboard-010 RC2l] Adds browser-side idle throttling: poll delay rises with user silence and stops after 10 minutes.
+- [CC-MINE-dashboard-010 RC2j] Resolves conf.php using the single canonical monitor symlink rule.
+- [CC-MINE-dashboard-010 RC2f] Makes conf.php lookup symlink-aware and raises worker-name limit to 20 characters with spaces.
+- [CC-MINE-dashboard-010 RC2e] Interact claims are accepted into the monitor dropbox; the monitor publishes worker changes.
+- [CC-MINE-dashboard-010 RC2d] Uses CC-MINE-worker-claim-002.php and raises worker-name limit to 16 characters.
+- [CC-MINE-dashboard-010 RC2c] Adds compact Interact dialog for signed worker-name and message-to-the-world claims, without changing manual tags.
 */
-$version = 'CC-MINE-dashboard-010-RC2b';
+$version = 'CC-MINE-dashboard-010-RC2n';
 
 function dashboardFindConfigPath() {
-    // Prefer conf.php outside the web document root. The same-directory path
-    // remains a compatibility fallback, but should be blocked from direct HTTP access.
-    $candidates = [
-        dirname(__DIR__) . DIRECTORY_SEPARATOR . 'conf.php',
-    ];
-    $monitorParent = @realpath(__DIR__ . DIRECTORY_SEPARATOR . 'monitor' . DIRECTORY_SEPARATOR . '..');
-    if ($monitorParent !== false) {
-        $candidates[] = $monitorParent . DIRECTORY_SEPARATOR . 'conf.php';
+    $monitorDir = @realpath(__DIR__ . DIRECTORY_SEPARATOR . 'monitor');
+    if ($monitorDir === false || $monitorDir === '') {
+        return null;
     }
-    $candidates[] = __DIR__ . DIRECTORY_SEPARATOR . 'conf.php';
-    foreach ($candidates as $path) {
-        if (is_file($path) && is_readable($path)) {
-            return $path;
-        }
+
+    $path = dirname($monitorDir) . DIRECTORY_SEPARATOR . 'conf.php';
+    if (is_file($path) && is_readable($path)) {
+        return $path;
     }
+
     return null;
 }
 
@@ -242,7 +222,10 @@ function h($value) {
 <style>
 :root{--bg:#07111f;--panel:#0f2136;--panel2:#122942;--line:#21476e;--text:#eef7ff;--muted:#86a4bf;--blue:<?php echo h($accentColor); ?>;--green:<?php echo h($liveColor); ?>;--yellow:<?php echo h($warningColor); ?>;--orange:#ffc857;--red:<?php echo h($dangerColor); ?>;--white:#eef7ff;--shadow:rgba(0,0,0,.35);--brand-start:<?php echo h($brandColor); ?>;--brand-end:<?php echo h($brandColorEnd); ?>}
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{font-family:Arial,Helvetica,sans-serif;margin:0;background:radial-gradient(circle at top left,#12365a 0,#07111f 42%,#04070d 100%);color:var(--text)}
-a{color:inherit}.topbar{position:sticky;top:0;z-index:1000;padding:8px 14px;background:linear-gradient(90deg,var(--brand-start),var(--brand-end));display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #3a78b4;box-shadow:0 6px 24px var(--shadow);min-height:88px}.brand{display:flex;align-items:center;gap:12px;min-width:0}.hamburger{width:48px;height:48px;border:1px solid rgba(255,255,255,.35);background:rgba(3,15,30,.3);color:white;border-radius:12px;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:8px}.hamburger:hover{background:rgba(255,255,255,.12)}.hamburger img{width:100%;height:100%;object-fit:contain}.hamburger-lines{width:28px;height:20px;display:flex;flex-direction:column;justify-content:space-between}.hamburger-lines span{display:block;height:3px;border-radius:4px;background:#eef7ff;box-shadow:0 0 8px rgba(84,185,255,.7)}.coin-title{display:flex;align-items:center;gap:12px;min-width:0}.coin-logo{width:76px;height:76px;object-fit:contain;border-radius:50%;background:rgba(255,255,255,.09);padding:3px;box-shadow:0 0 18px rgba(84,185,255,.34)}.coin-title h1{font-size:21px;margin:0;letter-spacing:.45px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.coin-title .sub{font-size:12px;color:#cce9ff;margin-top:2px}.coin-title .support{font-size:11px;color:#e7f5ff;margin-top:2px;line-height:1.15;opacity:.92}.status{display:flex;align-items:center;justify-content:flex-end;gap:12px;color:var(--white);text-align:right;min-width:330px}.status-info{font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.15;color:var(--white);max-width:115px;overflow:hidden;text-overflow:ellipsis;white-space:pre;text-align:right}.status.fresh .status-info{color:var(--green);text-shadow:0 0 12px rgba(34,255,130,.8)}.status.warm .status-info{color:var(--yellow);text-shadow:0 0 10px rgba(255,242,74,.55)}.status.error .status-info{color:var(--red);white-space:normal}.cc-link{display:flex;align-items:center;justify-content:flex-end;gap:8px;text-decoration:none;color:#dbefff;min-width:145px;background:rgba(155,215,255,.18);border:1px solid rgba(210,240,255,.28);border-radius:14px;padding:6px 10px;box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}.cc-link span{font-size:12px;line-height:1.05}.rooty-small{height:72px;width:72px;object-fit:contain;border-radius:50%;filter:drop-shadow(0 0 12px rgba(84,185,255,.32))}.drawer{position:fixed;z-index:1100;top:84px;left:12px;width:300px;max-width:calc(100vw - 24px);background:rgba(8,23,39,.98);border:1px solid var(--line);border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.55);padding:10px;display:none}.drawer.open{display:block}.drawer-separator{height:1px;background:rgba(120,170,220,.28);margin:8px 6px}.drawer-title{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;padding:8px 10px}.drawer button{display:block;width:100%;text-align:left;background:transparent;color:var(--text);border:0;border-radius:9px;padding:11px 12px;font-size:15px;cursor:pointer}.drawer button:hover,.drawer button.active{background:rgba(84,185,255,.18)}.grid{display:grid;grid-template-columns:1.05fr .95fr;gap:12px;padding:12px}.panel{background:linear-gradient(180deg,var(--panel),#0b1828);border:1px solid var(--line);border-radius:10px;padding:12px;min-height:190px;overflow:auto;box-shadow:0 10px 28px rgba(0,0,0,.28);scroll-margin-top:92px}.panel h2{font-size:16px;margin:0 0 10px 0;color:#9fd7ff;display:flex;align-items:center;gap:8px}.panel h2:before{content:"";width:8px;height:8px;border-radius:50%;background:var(--blue);box-shadow:0 0 12px var(--blue)}.wide{grid-column:1 / -1}table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px solid rgba(120,170,220,.22);padding:5px 7px;text-align:left;white-space:nowrap}th{color:#b7cee4;font-weight:600;background:#10263e}thead th{position:sticky;top:0;z-index:3;box-shadow:0 1px 0 rgba(120,170,220,.25)}.kv th{width:190px;position:static;background:transparent}.kv td{white-space:normal}.helpable{cursor:help;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}.helpable:hover{color:#fff;text-shadow:0 0 8px rgba(84,185,255,.8)}.bigline{font-size:19px;font-weight:bold;letter-spacing:.8px;padding:8px 10px;border-radius:8px;margin:2px 0 10px 0}.ok{background:rgba(55,214,122,.16);color:var(--green);border:1px solid rgba(55,214,122,.45)}.warn{background:rgba(255,200,87,.14);color:var(--orange);border:1px solid rgba(255,200,87,.45)}.bad{background:rgba(255,93,115,.15);color:var(--red);border:1px solid rgba(255,93,115,.45)}#summary_5min{max-height:430px}#live_events,#explorer{max-height:390px}#workers{max-height:420px}.initiative{margin:0 12px 14px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:linear-gradient(135deg,rgba(15,33,54,.92),rgba(5,13,22,.98));box-shadow:0 10px 28px rgba(0,0,0,.28)}.initiative-inner{display:grid;grid-template-columns:minmax(230px,.8fr) 1.2fr;align-items:center;gap:20px;padding:18px}.lottie-box{height:260px;max-height:36vh;display:flex;align-items:center;justify-content:center}.lottie-box canvas{max-width:100%;max-height:100%}.rooty-hero{max-height:240px;max-width:100%;object-fit:contain}.initiative h1{font-size:42px;margin:0 0 4px 0;letter-spacing:2px}.initiative h2{font-size:22px;margin:0 0 8px 0;color:#bfe3ff}.initiative h3{font-size:16px;margin:0 0 16px 0;color:var(--muted);font-weight:normal}.btn{display:inline-block;text-decoration:none;background:#eef7ff;color:#07111f;padding:10px 16px;border-radius:9px;font-weight:bold;margin-right:8px}.btn-source{background:#163b61;color:#e8f6ff;border:1px solid rgba(210,240,255,.35)}.footer-note{padding:0 12px 14px;color:var(--muted);font-size:12px;text-align:center}.modal-backdrop{position:fixed;z-index:2000;inset:0;background:rgba(0,0,0,.68);display:none;align-items:center;justify-content:center;padding:16px}.modal-backdrop.open{display:flex}.modal{width:min(760px,96vw);max-height:88vh;background:linear-gradient(180deg,#102842,#07111f);border:1px solid var(--line);border-radius:16px;box-shadow:0 28px 80px rgba(0,0,0,.7);overflow:hidden}.modal-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 16px;background:#123c71;border-bottom:1px solid var(--line)}.modal-title{font-weight:bold;color:#dff2ff}.modal-close{background:#d6263a;color:white;border:1px solid rgba(255,255,255,.55);border-radius:8px;font:bold 18px/22px Arial,Helvetica,sans-serif;width:34px;height:34px;cursor:pointer;box-shadow:0 0 14px rgba(255,93,115,.42)}.modal-close:hover{background:#ff4056}.modal-body{padding:16px;overflow:auto;max-height:calc(88vh - 125px);line-height:1.5}.modal-body p{margin:0 0 10px}.modal-body ul{margin:0 0 12px 22px;padding:0}.modal-body code{background:rgba(255,255,255,.08);padding:1px 4px;border-radius:4px}.modal-nav{display:flex;justify-content:space-between;gap:10px;padding:12px 16px;border-top:1px solid var(--line);background:rgba(0,0,0,.15)}.modal-nav button{background:#eef7ff;color:#07111f;border:0;border-radius:8px;padding:8px 12px;cursor:pointer;font-weight:bold}.modal-nav button:disabled{opacity:.35;cursor:not-allowed}@media(max-width:1000px){.grid{grid-template-columns:1fr}.kv th{width:130px}.wide{grid-column:auto}.status{min-width:230px}.coin-title h1{font-size:17px}.coin-logo{width:50px;height:50px}.rooty-small{width:50px;height:50px}.initiative-inner{grid-template-columns:1fr}.lottie-box{height:180px}}@media(max-width:650px){.topbar{align-items:flex-start;min-height:64px}.status{font-size:10px;min-width:82px;gap:6px}.status-info{max-width:82px;font-size:11px}.coin-title .sub{display:none}.cc-link{display:none}.coin-logo{width:38px;height:38px}.hamburger{width:40px;height:40px}.rooty-small{width:38px;height:38px}.initiative h1{font-size:30px}.initiative h2{font-size:18px}}
+a{color:inherit}.topbar{position:sticky;top:0;z-index:1000;padding:8px 14px;background:linear-gradient(90deg,var(--brand-start),var(--brand-end));display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #3a78b4;box-shadow:0 6px 24px var(--shadow);min-height:88px}.brand{display:flex;align-items:center;gap:12px;min-width:0}.hamburger{width:48px;height:48px;border:1px solid rgba(255,255,255,.35);background:rgba(3,15,30,.3);color:white;border-radius:12px;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:8px}.hamburger:hover{background:rgba(255,255,255,.12)}.hamburger img{width:100%;height:100%;object-fit:contain}.hamburger-lines{width:28px;height:20px;display:flex;flex-direction:column;justify-content:space-between}.hamburger-lines span{display:block;height:3px;border-radius:4px;background:#eef7ff;box-shadow:0 0 8px rgba(84,185,255,.7)}.coin-title{display:flex;align-items:center;gap:12px;min-width:0}.coin-logo{width:76px;height:76px;object-fit:contain;border-radius:50%;background:rgba(255,255,255,.09);padding:3px;box-shadow:0 0 18px rgba(84,185,255,.34)}.coin-title h1{font-size:21px;margin:0;letter-spacing:.45px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.coin-title .sub{font-size:12px;color:#cce9ff;margin-top:2px}.coin-title .support{font-size:11px;color:#e7f5ff;margin-top:2px;line-height:1.15;opacity:.92}.status{display:flex;align-items:center;justify-content:flex-end;gap:12px;color:var(--white);text-align:right;min-width:330px}.status-info{font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.15;color:var(--white);max-width:115px;overflow:hidden;text-overflow:ellipsis;white-space:pre;text-align:right}.status.fresh .status-info{color:var(--green);text-shadow:0 0 12px rgba(34,255,130,.8)}.status.warm .status-info{color:var(--yellow);text-shadow:0 0 10px rgba(255,242,74,.55)}.status.error .status-info{color:var(--red);white-space:normal}.attention-meter{min-width:96px;text-align:center;font-family:ui-monospace,Consolas,monospace;font-size:10px;color:#dff2ff}.attention-speed{font-size:11px;line-height:1.1;color:var(--attention-color,var(--green));text-shadow:0 0 9px var(--attention-color,var(--green));white-space:nowrap}.attention-dots{display:grid;grid-template-columns:repeat(10,1fr);gap:2px;margin-top:4px}.attention-dots i{display:block;height:5px;border-radius:4px;opacity:.22;box-shadow:none}.attention-dots i.on{opacity:1;box-shadow:0 0 7px currentColor}.attention-dots i:nth-child(1){background:#22ff82;color:#22ff82}.attention-dots i:nth-child(2){background:#65ff73;color:#65ff73}.attention-dots i:nth-child(3){background:#aaff66;color:#aaff66}.attention-dots i:nth-child(4){background:#d6ff55;color:#d6ff55}.attention-dots i:nth-child(5){background:#fff24a;color:#fff24a}.attention-dots i:nth-child(6){background:#ffd43b;color:#ffd43b}.attention-dots i:nth-child(7){background:#ffb238;color:#ffb238}.attention-dots i:nth-child(8){background:#ff8c3a;color:#ff8c3a}.attention-dots i:nth-child(9){background:#ff6845;color:#ff6845}.attention-dots i:nth-child(10){background:#ff4056;color:#ff4056}.cc-link{display:flex;align-items:center;justify-content:flex-end;gap:8px;text-decoration:none;color:#dbefff;min-width:145px;background:rgba(155,215,255,.18);border:1px solid rgba(210,240,255,.28);border-radius:14px;padding:6px 10px;box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}.cc-link span{font-size:12px;line-height:1.05}.rooty-small{height:72px;width:72px;object-fit:contain;border-radius:50%;filter:drop-shadow(0 0 12px rgba(84,185,255,.32))}.drawer{position:fixed;z-index:1100;top:84px;left:12px;width:300px;max-width:calc(100vw - 24px);background:rgba(8,23,39,.98);border:1px solid var(--line);border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.55);padding:10px;display:none}.drawer.open{display:block}.drawer-separator{height:1px;background:rgba(120,170,220,.28);margin:8px 6px}.drawer-title{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;padding:8px 10px}.drawer button{display:block;width:100%;text-align:left;background:transparent;color:var(--text);border:0;border-radius:9px;padding:11px 12px;font-size:15px;cursor:pointer}.drawer button:hover,.drawer button.active{background:rgba(84,185,255,.18)}.grid{display:grid;grid-template-columns:1.05fr .95fr;gap:12px;padding:12px}.panel{background:linear-gradient(180deg,var(--panel),#0b1828);border:1px solid var(--line);border-radius:10px;padding:12px;min-height:190px;overflow:auto;box-shadow:0 10px 28px rgba(0,0,0,.28);scroll-margin-top:92px}.panel h2{font-size:16px;margin:0 0 10px 0;color:#9fd7ff;display:flex;align-items:center;gap:8px}.panel h2:before{content:"";width:8px;height:8px;border-radius:50%;background:var(--blue);box-shadow:0 0 12px var(--blue)}.wide{grid-column:1 / -1}table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px solid rgba(120,170,220,.22);padding:5px 7px;text-align:left;white-space:nowrap}th{color:#b7cee4;font-weight:600;background:#10263e}thead th{position:sticky;top:0;z-index:3;box-shadow:0 1px 0 rgba(120,170,220,.25)}.kv th{width:190px;position:static;background:transparent}.kv td{white-space:normal}.helpable{cursor:help;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}.helpable:hover{color:#fff;text-shadow:0 0 8px rgba(84,185,255,.8)}.bigline{font-size:19px;font-weight:bold;letter-spacing:.8px;padding:8px 10px;border-radius:8px;margin:2px 0 10px 0}.ok{background:rgba(55,214,122,.16);color:var(--green);border:1px solid rgba(55,214,122,.45)}.warn{background:rgba(255,200,87,.14);color:var(--orange);border:1px solid rgba(255,200,87,.45)}.bad{background:rgba(255,93,115,.15);color:var(--red);border:1px solid rgba(255,93,115,.45)}#summary_5min{max-height:430px}#live_events,#explorer{max-height:390px}#workers{max-height:420px}.initiative{margin:0 12px 14px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:linear-gradient(135deg,rgba(15,33,54,.92),rgba(5,13,22,.98));box-shadow:0 10px 28px rgba(0,0,0,.28)}.initiative-inner{display:grid;grid-template-columns:minmax(230px,.8fr) 1.2fr;align-items:center;gap:20px;padding:18px}.lottie-box{height:260px;max-height:36vh;display:flex;align-items:center;justify-content:center}.lottie-box canvas{max-width:100%;max-height:100%}.rooty-hero{max-height:240px;max-width:100%;object-fit:contain}.initiative h1{font-size:42px;margin:0 0 4px 0;letter-spacing:2px}.initiative h2{font-size:22px;margin:0 0 8px 0;color:#bfe3ff}.initiative h3{font-size:16px;margin:0 0 16px 0;color:var(--muted);font-weight:normal}.btn{display:inline-block;text-decoration:none;background:#eef7ff;color:#07111f;padding:10px 16px;border-radius:9px;font-weight:bold;margin-right:8px}.btn-source{background:#163b61;color:#e8f6ff;border:1px solid rgba(210,240,255,.35)}.footer-note{padding:0 12px 14px;color:var(--muted);font-size:12px;text-align:center}.modal-backdrop{position:fixed;z-index:2000;inset:0;background:rgba(0,0,0,.68);display:none;align-items:center;justify-content:center;padding:16px}.modal-backdrop.open{display:flex}.modal{width:min(760px,96vw);max-height:88vh;background:linear-gradient(180deg,#102842,#07111f);border:1px solid var(--line);border-radius:16px;box-shadow:0 28px 80px rgba(0,0,0,.7);overflow:hidden}.modal-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 16px;background:#123c71;border-bottom:1px solid var(--line)}.modal-title{font-weight:bold;color:#dff2ff}.modal-close{background:#d6263a;color:white;border:1px solid rgba(255,255,255,.55);border-radius:8px;font:bold 18px/22px Arial,Helvetica,sans-serif;width:34px;height:34px;cursor:pointer;box-shadow:0 0 14px rgba(255,93,115,.42)}.modal-close:hover{background:#ff4056}.modal-body{padding:16px;overflow:auto;max-height:calc(88vh - 125px);line-height:1.5}.modal-body p{margin:0 0 10px}.modal-body ul{margin:0 0 12px 22px;padding:0}.modal-body code{background:rgba(255,255,255,.08);padding:1px 4px;border-radius:4px}.modal-nav{display:flex;justify-content:space-between;gap:10px;padding:12px 16px;border-top:1px solid var(--line);background:rgba(0,0,0,.15)}.modal-nav button{background:#eef7ff;color:#07111f;border:0;border-radius:8px;padding:8px 12px;cursor:pointer;font-weight:bold}.modal-nav button:disabled{opacity:.35;cursor:not-allowed}@media(max-width:1000px){.grid{grid-template-columns:1fr}.kv th{width:130px}.wide{grid-column:auto}.status{min-width:230px}.coin-title h1{font-size:17px}.coin-logo{width:50px;height:50px}.rooty-small{width:50px;height:50px}.initiative-inner{grid-template-columns:1fr}.lottie-box{height:180px}}@media(max-width:650px){.topbar{align-items:flex-start;min-height:64px}.status{font-size:10px;min-width:82px;gap:6px}.status-info{max-width:82px;font-size:11px}.attention-meter{display:none}.coin-title .sub{display:none}.cc-link{display:none}.coin-logo{width:38px;height:38px}.hamburger{width:40px;height:40px}.rooty-small{width:38px;height:38px}.initiative h1{font-size:30px}.initiative h2{font-size:18px}}
+
+.worker-with-message td:first-child{color:var(--green);text-shadow:0 0 10px rgba(34,255,130,.72);font-weight:bold}.worker-message-cell{cursor:pointer;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:3px}.interact-form{display:grid;gap:10px}.interact-radios{display:flex;gap:18px;flex-wrap:wrap}.interact-form label{font-size:12px;color:#b7cee4}.interact-form input,.interact-form textarea{width:100%;background:#061423;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px;font:13px Arial,Helvetica,sans-serif}.interact-form textarea{min-height:125px;resize:vertical}.interact-form input[readonly]{color:var(--green);font-family:ui-monospace,Consolas,monospace}.interact-actions{display:flex;gap:10px;justify-content:flex-end}.interact-actions button{border:0;border-radius:8px;padding:9px 13px;font-weight:bold;cursor:pointer}.interact-actions .submit{background:var(--green);color:#04110b}.interact-actions .cancel{background:#eef7ff;color:#07111f}.interact-note{font-size:11px;color:var(--muted);line-height:1.3}.interact-status{font-size:12px;min-height:18px}.interact-status.ok{color:var(--green);background:transparent;border:0}.interact-status.bad{color:var(--red);background:transparent;border:0}.modal-backdrop.message-mode .modal-nav{display:none}.modal-backdrop.message-mode .modal-body{max-height:calc(88vh - 72px);white-space:pre-wrap}
+
 </style>
 </head>
 <body>
@@ -264,6 +247,10 @@ a{color:inherit}.topbar{position:sticky;top:0;z-index:1000;padding:8px 14px;back
   </div>
   <div class="status" id="statusBox">
     <div class="status-info" id="status">starting</div>
+    <div class="attention-meter" id="attentionMeter" title="Dashboard refresh speed">
+      <div class="attention-speed" id="attentionSpeed">LIVE 2s</div>
+      <div class="attention-dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    </div>
     <a class="cc-link" href="https://git.communitycoins.org/Communitycoins.Rooty/CC-MINE" target="_blank" rel="noopener" title="Open CC-MINE project">
       <?php if ($rootyLogo !== ''): ?><img class="rooty-small" src="<?php echo h($rootyLogo); ?>" alt="Rooty"><?php endif; ?>
       <span>Community<br>Coins</span>
@@ -281,6 +268,8 @@ a{color:inherit}.topbar{position:sticky;top:0;z-index:1000;padding:8px 14px;back
 <div class="drawer-separator"></div>
 <button data-help="instructions_miners" data-label-tag="instructions_miners" data-label-fallback="Instructions for miners">Instructions for miners</button>
 <button data-help="section_overall" data-label-tag="ui_manual_help" data-label-fallback="Manual / dashboard help">Manual / dashboard help</button>
+<div class="drawer-separator"></div>
+<button id="interactButton" type="button">Interact</button>
 <?php if (count($availableLanguages) > 1): ?>
 <div class="drawer-separator"></div>
 <div class="drawer-title" data-label-tag="ui_language" data-label-fallback="Language">Language</div>
@@ -324,6 +313,32 @@ a{color:inherit}.topbar{position:sticky;top:0;z-index:1000;padding:8px 14px;back
     </div>
   </div>
 </div>
+<div class="modal-backdrop" id="interactModal" role="dialog" aria-modal="true" aria-hidden="true">
+  <div class="modal">
+    <div class="modal-header">
+      <div class="modal-title">Interact</div>
+      <button class="modal-close" id="interactClose" aria-label="Close interact">X</button>
+    </div>
+    <div class="modal-body">
+      <div class="interact-form">
+        <div class="interact-radios">
+          <label><input type="radio" name="interactAction" value="worker-name" checked> worker-name</label>
+          <label><input type="radio" name="interactAction" value="message-to-the-world"> message-to-the-world</label>
+        </div>
+        <label>value:<textarea id="interactValue" maxlength="5000" spellcheck="true"></textarea></label>
+        <label>worker address:<input id="interactWorker" type="text" autocomplete="off"></label>
+        <label>sign message:<input id="interactHash" type="text" readonly></label>
+        <label>signature:<input id="interactSignature" type="text" autocomplete="off"></label>
+        <div class="interact-note">Worker names and full messages are loaded once when this dashboard opens. Reload the dashboard to read new or changed names or messages. Inappropriate messages can be removed and messaging can be disabled.</div>
+        <div class="interact-status" id="interactStatus"></div>
+        <div class="interact-actions">
+          <button class="cancel" id="interactCancel" type="button">CANCEL</button>
+          <button class="submit" id="interactSubmit" type="button">SUBMIT</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 <?php if ($hasLottie): ?>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/bodymovin/5.9.6/lottie_canvas.min.js" integrity="sha512-89UesjjGg8z9yeEODKvql4RxpS1V1WF62R4sOqG3vf1lJb5fw3ol0R25T0RXZYbwBvtfq8IIky/fTSEQlXmLPA==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/bodymovin/5.9.6/lottie.min.js" integrity="sha512-yAr4fN9WZH6hESbOwoFZGtSgOP+LSZbs/JeoDr02pOX4yUFfI++qC9YwIQXIGffhnzliykJtdWTV/v3PxSz8aw==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
@@ -349,15 +364,34 @@ let statusTimers = [];
 let manualLoaded = false;
 let manualBlocks = {};
 let manualOrder = [];
+let workerStatic = {workers:{}, byAddress:{}};
+let workerStaticLoaded = false;
 let currentHelpTag = null;
 const statusBox = document.getElementById('statusBox');
 const statusLine = document.getElementById('status');
+const attentionMeter = document.getElementById('attentionMeter');
+const attentionSpeed = document.getElementById('attentionSpeed');
+const attentionDots = attentionMeter ? Array.from(attentionMeter.querySelectorAll('.attention-dots i')) : [];
+const attentionColors = ['#22ff82','#65ff73','#aaff66','#d6ff55','#fff24a','#ffd43b','#ffb238','#ff8c3a','#ff6845','#ff4056'];
+const basePollSeconds = 2;
+const sleepAfterSeconds = 600;
+let latestUserActivity = Date.now();
+let pollTimer = null;
+let pollInFlight = false;
 const drawer = document.getElementById('drawer');
 const helpModal = document.getElementById('helpModal');
 const helpTitle = document.getElementById('helpTitle');
 const helpBody = document.getElementById('helpBody');
 const helpPrev = document.getElementById('helpPrev');
 const helpNext = document.getElementById('helpNext');
+const interactModal = document.getElementById('interactModal');
+const interactButton = document.getElementById('interactButton');
+const interactValue = document.getElementById('interactValue');
+const interactWorker = document.getElementById('interactWorker');
+const interactHash = document.getElementById('interactHash');
+const interactSignature = document.getElementById('interactSignature');
+const interactStatus = document.getElementById('interactStatus');
+const interactSubmit = document.getElementById('interactSubmit');
 
 document.getElementById('menuButton').addEventListener('click', function(){
   drawer.classList.toggle('open');
@@ -390,8 +424,16 @@ document.getElementById('helpClose').addEventListener('click', closeHelp);
 helpModal.addEventListener('click', function(ev){ if(ev.target === helpModal) closeHelp(); });
 helpPrev.addEventListener('click', function(){ pageHelp(-1); });
 helpNext.addEventListener('click', function(){ pageHelp(1); });
+interactButton.addEventListener('click', openInteract);
+document.getElementById('interactClose').addEventListener('click', closeInteract);
+document.getElementById('interactCancel').addEventListener('click', closeInteract);
+interactModal.addEventListener('click', function(ev){ if(ev.target === interactModal) closeInteract(); });
+document.querySelectorAll('input[name="interactAction"]').forEach(function(el){ el.addEventListener('change', updateInteractHash); });
+interactValue.addEventListener('input', updateInteractHash);
+interactWorker.addEventListener('input', updateInteractHash);
+interactSubmit.addEventListener('click', submitInteract);
 document.addEventListener('keydown', function(ev){
-  if(ev.key === 'Escape') closeHelp();
+  if(ev.key === 'Escape') { closeHelp(); closeInteract(); }
   if(helpModal.classList.contains('open') && ev.key === 'ArrowLeft') pageHelp(-1);
   if(helpModal.classList.contains('open') && ev.key === 'ArrowRight') pageHelp(1);
 });
@@ -401,6 +443,142 @@ async function fetchText(url){
   if(!r.ok) throw new Error(url + ' ' + r.status);
   return await r.text();
 }
+async function loadWorkerStaticOnce(){
+  try{
+    const text = await fetchText('monitor/worker_static.html');
+    const doc = new DOMParser().parseFromString(text, 'text/html');
+    const node = doc.getElementById('worker-static-data');
+    const data = JSON.parse(node ? node.textContent : text);
+    workerStatic = data && data.workers ? data : {workers:{}, byAddress:{}};
+    if(!workerStatic.workers) workerStatic.workers = {};
+    if(!workerStatic.byAddress) workerStatic.byAddress = {};
+    workerStaticLoaded = true;
+  }catch(e){
+    workerStatic = {workers:{}, byAddress:{}};
+    workerStaticLoaded = false;
+  }
+}
+async function sha256Hex(text){
+  if(!window.crypto || !window.crypto.subtle || !window.TextEncoder) throw new Error('browser SHA-256 unavailable');
+  const bytes = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest)).map(function(b){ return b.toString(16).padStart(2,'0'); }).join('');
+}
+function interactAction(){
+  const el = document.querySelector('input[name="interactAction"]:checked');
+  return el ? el.value : 'worker-name';
+}
+function normalizeInteractValue(value){
+  return String(value || '').replace(/\r\n/g,'\n').replace(/\r/g,'\n').trim();
+}
+function buildInteractCanonical(){
+  return 'CC-MINE miner claim\ncoin=' + (helpContext.coin || '') + '\nworker=' + interactWorker.value.trim() + '\naction=' + interactAction() + '\nvalue=' + normalizeInteractValue(interactValue.value);
+}
+async function updateInteractHash(){
+  const action = interactAction();
+  interactValue.maxLength = action === 'worker-name' ? 20 : 5000;
+  try{
+    interactHash.value = await sha256Hex(buildInteractCanonical());
+    setInteractStatus('', '');
+  }catch(e){
+    interactHash.value = '';
+    setInteractStatus(e.message, 'bad');
+  }
+}
+function setInteractStatus(text, cls){
+  interactStatus.classList.remove('ok','bad');
+  if(cls) interactStatus.classList.add(cls);
+  interactStatus.textContent = text || '';
+}
+function openInteract(){
+  drawer.classList.remove('open');
+  interactModal.classList.add('open');
+  interactModal.setAttribute('aria-hidden','false');
+  updateInteractHash();
+  setTimeout(function(){ interactValue.focus(); }, 50);
+}
+function closeInteract(){
+  interactModal.classList.remove('open');
+  interactModal.setAttribute('aria-hidden','true');
+}
+async function submitInteract(){
+  const payload = {
+    action: interactAction(),
+    value: normalizeInteractValue(interactValue.value),
+    worker: interactWorker.value.trim(),
+    signature: interactSignature.value.trim(),
+    messageHash: interactHash.value.trim()
+  };
+  if(!payload.worker || !payload.value || !payload.signature || !payload.messageHash){ setInteractStatus('missing field', 'bad'); return; }
+  interactSubmit.disabled = true;
+  setInteractStatus('verifying...', '');
+  try{
+    const r = await fetch('CC-MINE-worker-claim.php', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload), cache:'no-store'});
+    const data = await r.json();
+    if(!r.ok || !data.ok){ throw new Error(data && data.error ? data.error : ('HTTP ' + r.status)); }
+    setInteractStatus((data && data.message) ? data.message : 'signature accepted; waiting for monitor publication', 'ok');
+    refresh(true);
+    setTimeout(closeInteract, 1600);
+  }catch(e){
+    setInteractStatus(e.message, 'bad');
+  }finally{
+    interactSubmit.disabled = false;
+  }
+}
+function openMessagePopup(message){
+  currentHelpTag = null;
+  helpModal.classList.add('message-mode');
+  helpTitle.textContent = 'Message to the world';
+  helpBody.textContent = message || '';
+  helpModal.classList.add('open');
+  helpModal.setAttribute('aria-hidden','false');
+}
+function workerStaticRecordForCell(cell){
+  const key = cell.getAttribute('data-worker-key') || cell.getAttribute('data-worker-message-key') || '';
+  if(key && workerStatic.workers && Object.prototype.hasOwnProperty.call(workerStatic.workers, key)){
+    return workerStatic.workers[key];
+  }
+  const address = cell.getAttribute('data-worker-address') || '';
+  if(address && workerStatic.byAddress && Object.prototype.hasOwnProperty.call(workerStatic.byAddress, address)){
+    const mappedKey = workerStatic.byAddress[address];
+    if(mappedKey && workerStatic.workers && Object.prototype.hasOwnProperty.call(workerStatic.workers, mappedKey)){
+      return workerStatic.workers[mappedKey];
+    }
+  }
+  return null;
+}
+function applyWorkerStatic(panel){
+  panel.querySelectorAll('td[data-worker-key],td[data-worker-address]').forEach(function(cell){
+    const rec = workerStaticRecordForCell(cell);
+    const address = cell.getAttribute('data-worker-address') || '';
+    if(rec && rec.workerName){
+      cell.textContent = rec.workerName;
+    }
+    if(rec && rec.firstSeenAt && !cell.title){
+      cell.title = address + ' firstSeen=' + localDateTimeFromUnix(rec.firstSeenAt);
+    }
+    if(rec && rec.message){
+      const tr = cell.closest('tr');
+      if(tr) tr.classList.add('worker-with-message');
+      cell.classList.add('worker-message-cell');
+      if(rec.workerKey) cell.setAttribute('data-worker-message-key', rec.workerKey);
+      cell.title = rec.messageTitle || String(rec.message).substring(0, 80);
+    }
+    if(cell.dataset.messageBound === '1') return;
+    cell.dataset.messageBound = '1';
+    cell.addEventListener('click', function(ev){
+      const latest = workerStaticRecordForCell(cell);
+      if(latest && latest.message){
+        ev.stopPropagation();
+        openMessagePopup(latest.message || '');
+      }else if(cell.classList.contains('worker-message-cell')){
+        ev.stopPropagation();
+        openMessagePopup('Full messages are loaded only when the dashboard opens. Reload the dashboard to read this message.');
+      }
+    });
+  });
+}
+
 function clearStatusTimers(){
   while(statusTimers.length){ clearTimeout(statusTimers.pop()); }
 }
@@ -540,6 +718,7 @@ function enhanceFragment(name){
   if(name === 'overall') normalizeOverallPresentation(panel);
   if(name === 'current_block' && !helpContext.oeruEnabled){ const row=findKvRow(panel,'OERU mode'); if(row) row.style.display='none'; }
   if(name === 'explorer') fillExplorerDifficulty(panel);
+  if(name === 'workers') applyWorkerStatic(panel);
   const h2 = panel.querySelector('h2');
   if(h2 && sectionHelp[name]){
     const fallback = h2.getAttribute('data-original-label') || h2.textContent.trim();
@@ -662,6 +841,7 @@ async function openHelp(tag, fallback){
 }
 function closeHelp(){
   helpModal.classList.remove('open');
+  helpModal.classList.remove('message-mode');
   helpModal.setAttribute('aria-hidden','true');
 }
 function updateHelpNav(){
@@ -676,6 +856,88 @@ function pageHelp(delta){
   if(next < 0 || next >= manualOrder.length) return;
   openHelp(manualOrder[next]);
 }
+
+function currentPollIntervalSeconds(){
+  if(document.hidden) return null;
+  const silentSeconds = Math.max(0, (Date.now() - latestUserActivity) / 1000);
+  if(silentSeconds >= sleepAfterSeconds) return null;
+  const interval = Math.max(basePollSeconds, basePollSeconds * (silentSeconds / 60));
+  return Math.min(20, interval);
+}
+function attentionStep(){
+  if(document.hidden) return 9;
+  const silentSeconds = Math.max(0, (Date.now() - latestUserActivity) / 1000);
+  if(silentSeconds >= sleepAfterSeconds) return 9;
+  return Math.max(0, Math.min(9, Math.floor(silentSeconds / 60)));
+}
+function updateAttentionMeter(){
+  if(!attentionMeter || !attentionSpeed) return;
+  const interval = currentPollIntervalSeconds();
+  const step = attentionStep();
+  const color = attentionColors[step] || attentionColors[0];
+  attentionMeter.style.setProperty('--attention-color', color);
+  attentionDots.forEach(function(dot, idx){ dot.classList.toggle('on', idx <= step); });
+  if(interval === null){
+    attentionSpeed.textContent = document.hidden ? 'HIDDEN' : 'SLEEP';
+    attentionMeter.title = 'Dashboard refresh is paused. Move the mouse or focus the tab to resume.';
+  }else{
+    const label = interval <= 2.05 ? 'LIVE 2s' : ('IDLE ' + Math.round(interval) + 's');
+    const silentSeconds = Math.max(0, Math.round((Date.now() - latestUserActivity) / 1000));
+    attentionSpeed.textContent = label;
+    attentionMeter.title = 'Dashboard refresh interval: ' + Math.round(interval) + 's / user silent: ' + silentSeconds + 's';
+  }
+}
+function scheduleNextPoll(){
+  if(pollTimer !== null){
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  updateAttentionMeter();
+  const interval = currentPollIntervalSeconds();
+  if(interval === null) return;
+  pollTimer = setTimeout(runScheduledPoll, interval * 1000);
+}
+async function runScheduledPoll(){
+  pollTimer = null;
+  if(pollInFlight){
+    scheduleNextPoll();
+    return;
+  }
+  pollInFlight = true;
+  try{
+    await refresh(false);
+  }finally{
+    pollInFlight = false;
+    scheduleNextPoll();
+  }
+}
+function noteUserActivity(){
+  const oldInterval = currentPollIntervalSeconds();
+  const now = Date.now();
+  if(now - latestUserActivity < 1000 && oldInterval !== null) return;
+  latestUserActivity = now;
+  updateAttentionMeter();
+  const newInterval = currentPollIntervalSeconds();
+  if(oldInterval === null){
+    refresh(true);
+    scheduleNextPoll();
+  }else if(newInterval !== null && oldInterval > newInterval + 1){
+    scheduleNextPoll();
+  }
+}
+['mousemove','mousedown','keydown','touchstart','scroll','focus'].forEach(function(evName){
+  window.addEventListener(evName, noteUserActivity, {passive:true});
+});
+document.addEventListener('visibilitychange', function(){
+  if(document.hidden){
+    scheduleNextPoll();
+  }else{
+    latestUserActivity = Date.now();
+    updateAttentionMeter();
+    refresh(true);
+    scheduleNextPoll();
+  }
+});
 async function refresh(force=false){
   try{
     const check = await fetchText('monitor/state.check');
@@ -701,9 +963,8 @@ async function refresh(force=false){
     statusLine.textContent = 'dashboard error: ' + e.message;
   }
 }
-loadManual().then(function(){ applyStaticLabels(); refresh(true); });
-setInterval(function(){ refresh(false); }, 2000);
-setInterval(function(){ renderStatus(false); }, 1000);
+loadManual().then(async function(){ applyStaticLabels(); await loadWorkerStaticOnce(); refresh(true); scheduleNextPoll(); });
+setInterval(function(){ renderStatus(false); updateAttentionMeter(); }, 1000);
 </script>
 </body>
 </html>
