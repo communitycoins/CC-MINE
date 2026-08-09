@@ -1,41 +1,19 @@
 <?php
-/* [CC-MINE-monitor-013]
+/* [CC-MINE-monitor-023]
 CommunityCoins CC-MINE monitor tailer.
 
 Changes:
-- [CC-MINE-monitor-013] Treats flushed as a separate deferred-queue resolution metric instead of a submit-classification summand, counts per-worker queue purges/clears as flushed, and labels the submit equation as submits= direct+ throttled+ stale.
-- [CC-MINE-monitor-012] Reorganizes worker submit accounting as submits= direct+ throttled+ stale+ flushed, removes conn/job from the worker table, and uses compact last-status labels.
-- [CC-MINE-monitor-011] Adds stale counters to worker and summary views, including stale submits dropped after an already accepted prevhash.
-- [CC-MINE-monitor-010] Reads unix ts= log fields when available and emits
-  local-time spans in dashboard fragments; old logs without ts= still fall back
-  to parsed log timestamps.
-- [CC-MINE-monitor-009] Shows workers that were seen today via profile/work-sent
-  runtime events even before their first submit.
-- [CC-MINE-monitor-008] Stops tailing stratumDebug.log for monitor state;
-  throttleFlush/queue state is now read from runtime stratum.log.
-
-- [CC-MINE-monitor-007] Follows CC-Stratum-3-241 submit-silence connection-kick wording and config fields.
-- [CC-MINE-monitor-006] Calms overall health wording and only shows
-  disconnect live-events prominently when a worker is attached. Anonymous
-  read_eof disconnects still count in totals but no longer look alarming.
-- [CC-MINE-monitor-005] Treats CONFIG_NO_SUBMIT_RECONNECT as configuration
-  instead of a live no-submit reconnect event, preventing a startup false positive.
-- [CC-MINE-monitor-004] Adds a combined blocksFound column to the workers
-  section so direct and throttleFlush achievements are visible at a glance.
-- [CC-MINE-monitor-003] Bootstraps static config from conf.php so the dashboard
-  has coin/port/target/policy values even when the monitor starts after CC-MINE,
-  and tracks active connections separately from total connects/disconnects.
-- [CC-MINE-monitor-002] Adds workers.html and explorer.html, writes state.check
-  before the dashboard fetches larger state/fragments, and archives/truncates log
-  files at midnight. Worker ids are shortened for display. The monitor still
-  starts at EOF by default and only tails appended log bytes.
-- [CC-MINE-monitor-001] Initial tailer: renders overall, current block,
-  5-minute summaries and live events from CC-MINE logs.
+- [CC-MINE-monitor-023] Builds worker_static.html from worker profile files first, so manual changes in workers/<coin>/ are picked up.
+- [CC-MINE-monitor-019] Writes worker_messages.json for one-time dashboard startup loading and allows 5k message-to-the-world text.
+- [CC-MINE-monitor-018] Adds interact-bin proceedings archive for Interact claims.
+- [CC-MINE-monitor-017] Raises Interact worker-name limit to 20 characters and allows spaces.
+- [CC-MINE-monitor-016] Owns Interact publishing: creates monitor/interact-inbox, verifies queued signed claims, then writes workerName and message files as the monitor user.
+- [CC-MINE-monitor-015] Adds miner identity/profile enrichment: firstSeenAt, optional workerName, and message-to-the-world display from worker profile files.
 
 PHP <= 7.3, no classes, no external dependencies.
 */
 
-define('CC_MINE_MONITOR_VERSION', 'CC-MINE-monitor-013');
+define('CC_MINE_MONITOR_VERSION', 'CC-MINE-monitor-023');
 
 $options = parseMonitorOptions($argv);
 $root = rtrim($options['root'], DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
@@ -45,6 +23,7 @@ $monitorDir = $root . 'monitor' . DIRECTORY_SEPARATOR;
 if (!is_dir($monitorDir)) {
     @mkdir($monitorDir, 0777, true);
 }
+ensureInteractInbox($monitorDir);
 
 $files = [
     'stratum' => $logsDir . 'stratum.log',
@@ -64,6 +43,7 @@ foreach ($files as $key => $path) {
 
 $state = initialMonitorState();
 bootstrapMonitorConfigFromConf($state, $root);
+processInteractInbox($state, $root, $monitorDir);
 writeAllFragments($monitorDir, $state, true);
 
 while (true) {
@@ -79,6 +59,10 @@ while (true) {
             }
             $changed = true;
         }
+    }
+
+    if (processInteractInbox($state, $root, $monitorDir)) {
+        $changed = true;
     }
 
     if ($changed || (time() - $state['lastWriteAt']) >= 10) {
@@ -209,6 +193,54 @@ function bootstrapMonitorConfigFromConf(&$state, $root) {
     if (isset($config['throttleFlush']) && is_array($config['throttleFlush'])) {
         $f = $config['throttleFlush'];
         $state['config']['throttleFlush'] = 'enabled=' . boolWord(valueOr($f, 'enabled', '?')) . ' speed=' . valueOr($f, 'flushSpeed', '?') . ' maxQueue=' . valueOr($f, 'maxQueue', '?') . ' after=' . valueOr($f, 'afterSeconds', '?');
+    }
+
+    if (isset($config['workerProfiles']) && is_array($config['workerProfiles']) && isset($config['workerProfiles']['dir']) && $config['workerProfiles']['dir'] !== '') {
+        $state['config']['workerProfilesDir'] = (string)$config['workerProfiles']['dir'];
+    } else {
+        $state['config']['workerProfilesDir'] = rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'workers';
+    }
+
+    applyMonitorCoinRuntimeConfig($config, $coinKey);
+    if (isset($config['daemon']) && is_array($config['daemon'])) {
+        $daemon = [];
+        foreach (['host', 'port', 'user', 'pass'] as $key) {
+            if (isset($config['daemon'][$key]) && $config['daemon'][$key] !== '') {
+                $daemon[$key] = $config['daemon'][$key];
+            }
+        }
+        if (count($daemon) === 4) {
+            $state['config']['daemon'] = $daemon;
+        }
+    }
+}
+
+function applyMonitorCoinRuntimeConfig(&$config, $coinKey) {
+    if ($coinKey === '' || empty($config['coins']) || !is_array($config['coins']) || empty($config['coins'][$coinKey]) || !is_array($config['coins'][$coinKey])) {
+        return;
+    }
+    $coinConfig = $config['coins'][$coinKey];
+    if (!isset($config['daemon']) || !is_array($config['daemon'])) {
+        $config['daemon'] = [];
+    }
+    if (!empty($coinConfig['daemon']) && is_array($coinConfig['daemon'])) {
+        foreach (['host', 'port', 'user', 'pass'] as $key) {
+            if (array_key_exists($key, $coinConfig['daemon'])) {
+                $config['daemon'][$key] = $coinConfig['daemon'][$key];
+            }
+        }
+    }
+    $daemonMap = [
+        'rpcHost' => 'host',
+        'rpcPort' => 'port',
+        'rpcUser' => 'user',
+        'rpcPassword' => 'pass',
+        'rpcPass' => 'pass',
+    ];
+    foreach ($daemonMap as $source => $target) {
+        if (array_key_exists($source, $coinConfig)) {
+            $config['daemon'][$target] = $coinConfig[$source];
+        }
     }
 }
 
@@ -762,6 +794,9 @@ function processWorkerSeenLine(&$state, $ts, $kv, $reason) {
     }
 
     $w =& $state['workers'][$worker];
+    if (isset($kv['key']) && $kv['key'] !== '') {
+        $w['workerKey'] = $kv['key'];
+    }
     $w['lastSeenAt'] = $seenAt;
     $w['lastSeen'] = substr($ts, 11, 8);
     $w['status'] = 'connected';
@@ -874,8 +909,13 @@ function ensureWorker(&$state, $worker) {
             'lastSubmit' => '-',
             'lastSeenAt' => 0,
             'lastSeen' => '-',
+            'firstSeenAt' => 0,
             'authorizedAt' => 0,
             'connection' => '-',
+            'workerKey' => '',
+            'workerName' => '',
+            'message' => '',
+            'messageTitle' => '',
             'job' => '-',
             'height' => '-',
             'diff' => '-',
@@ -1041,6 +1081,9 @@ function h($value) {
 }
 
 function writeAllFragments($monitorDir, &$state, $force) {
+    global $root;
+    refreshWorkerProfileExtras($state, $root);
+
     $fragments = [
         'overall' => renderOverall($state),
         'current_block' => renderCurrentBlock($state),
@@ -1053,6 +1096,8 @@ function writeAllFragments($monitorDir, &$state, $force) {
     foreach ($fragments as $name => $html) {
         writeFragment($monitorDir, $state, $name, $html, $force);
     }
+
+    writeWorkerStaticHtml($monitorDir, $state, $root, $force);
 
     $state['lastWriteAt'] = time();
     $json = json_encode([
@@ -1071,6 +1116,130 @@ function writeFragment($monitorDir, &$state, $name, $html, $force) {
     if ($force || $old !== $html) {
         @file_put_contents($path, $html);
         $state['fragments'][$name]++;
+    }
+}
+
+function writeWorkerStaticHtml($monitorDir, $state, $root, $force) {
+    $workers = [];
+    $byAddress = [];
+    $dir = monitorWorkerProfilesDir($state, $root);
+
+    // Static worker information is owned by workers/<coin>/.
+    // Manual changes in <workerkey>.json and <workerkey>.txt must be visible
+    // after the next monitor write and a dashboard reload.
+    if (is_dir($dir)) {
+        $files = glob($dir . DIRECTORY_SEPARATOR . '*.json');
+        if (is_array($files)) {
+            sort($files);
+            foreach ($files as $path) {
+                $key = monitorSafeWorkerKey(basename($path, '.json'));
+                if ($key === '') {
+                    continue;
+                }
+
+                $raw = @file_get_contents($path);
+                $profile = ($raw !== false) ? json_decode($raw, true) : null;
+                if (!is_array($profile)) {
+                    continue;
+                }
+
+                $worker = trim((string)valueOr($profile, 'worker', ''));
+                if ($worker === '') {
+                    continue;
+                }
+
+                $message = '';
+                $messageUpdatedAt = 0;
+                $messagePath = dirname($path) . DIRECTORY_SEPARATOR . $key . '.txt';
+                if (is_file($messagePath) && is_readable($messagePath)) {
+                    $text = @file_get_contents($messagePath);
+                    if ($text !== false) {
+                        $text = trim($text);
+                        if ($text !== '' && monitorValidUtf8($text)) {
+                            $message = $text;
+                            $mtime = @filemtime($messagePath);
+                            $messageUpdatedAt = $mtime ? (int)$mtime : 0;
+                        }
+                    }
+                }
+
+                $workers[$key] = [
+                    'workerKey' => $key,
+                    'workerAddress' => $worker,
+                    'workerName' => trim((string)valueOr($profile, 'workerName', '')),
+                    'firstSeenAt' => (int)valueOr($profile, 'firstSeenAt', 0),
+                    'claimUpdatedAt' => (int)valueOr($profile, 'claimUpdatedAt', 0),
+                    'messageUpdatedAt' => $messageUpdatedAt,
+                    'messageTitle' => $message !== '' ? utf8Snippet($message, 80) : '',
+                    'message' => $message,
+                ];
+                $byAddress[$worker] = $key;
+            }
+        }
+    }
+
+    // Add live workers for which no static profile exists yet.
+    if (!empty($state['workers']) && is_array($state['workers'])) {
+        foreach ($state['workers'] as $workerAddress => $w) {
+            if (!is_array($w)) {
+                continue;
+            }
+            $worker = trim((string)valueOr($w, 'id', $workerAddress));
+            if ($worker === '') {
+                continue;
+            }
+
+            $key = '';
+            if (isset($byAddress[$worker])) {
+                $key = $byAddress[$worker];
+            } else {
+                $profileInfo = monitorLoadProfileByWorker($state, $root, $worker);
+                if ($profileInfo !== null) {
+                    $key = monitorSafeWorkerKey($profileInfo['key']);
+                }
+                if ($key === '') {
+                    $key = monitorSafeWorkerKey(valueOr($w, 'workerKey', ''));
+                }
+            }
+
+            if ($key === '' || isset($workers[$key])) {
+                continue;
+            }
+
+            $workers[$key] = [
+                'workerKey' => $key,
+                'workerAddress' => $worker,
+                'workerName' => '',
+                'firstSeenAt' => (int)valueOr($w, 'firstSeenAt', 0),
+                'claimUpdatedAt' => 0,
+                'messageUpdatedAt' => 0,
+                'messageTitle' => '',
+                'message' => '',
+            ];
+            $byAddress[$worker] = $key;
+        }
+    }
+
+    ksort($workers);
+    ksort($byAddress);
+    $data = [
+        'version' => CC_MINE_MONITOR_VERSION,
+        'generatedAt' => date('Y-m-d H:i:s'),
+        'generatedUnix' => time(),
+        'workers' => $workers,
+        'byAddress' => $byAddress,
+    ];
+    $json = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP);
+    if ($json === false) {
+        return;
+    }
+
+    $html = "<!doctype html><meta charset=\"utf-8\">\n" .
+        "<script type=\"application/json\" id=\"worker-static-data\">" . $json . "</script>\n";
+    $path = $monitorDir . 'worker_static.html';
+    $old = is_file($path) ? @file_get_contents($path) : '';
+    if ($force || $old !== $html) {
+        @file_put_contents($path, $html);
     }
 }
 
@@ -1125,6 +1294,444 @@ function renderCurrentBlock($state) {
     return $html;
 }
 
+
+function monitorWorkerProfilesDir($state, $root) {
+    $base = valueOr(valueOr($state, 'config', []), 'workerProfilesDir', '');
+    if ($base === '') {
+        $base = rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'workers';
+    }
+    return rtrim($base, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . monitorProfileCoinKey($state);
+}
+
+function monitorProfileCoinKey($state) {
+    $coin = valueOr(valueOr($state, 'config', []), 'coin', 'default');
+    $coin = strtolower(preg_replace('/[^A-Za-z0-9_-]+/', '_', (string)$coin));
+    return $coin !== '' ? $coin : 'default';
+}
+
+function monitorSafeWorkerKey($key) {
+    $key = strtolower(trim((string)$key));
+    return preg_match('/^[a-f0-9]{16,64}$/', $key) ? $key : '';
+}
+
+function monitorWorkerSeenCandidate($w) {
+    $candidates = [];
+    foreach (['firstSeenAt', 'lastSeenAt', 'lastSubmitAt', 'authorizedAt'] as $key) {
+        if (!empty($w[$key]) && is_numeric($w[$key]) && (int)$w[$key] > 0) {
+            $candidates[] = (int)$w[$key];
+        }
+    }
+    if (empty($candidates)) {
+        return time();
+    }
+    return min($candidates);
+}
+
+
+function ensureInteractInbox($monitorDir) {
+    $dir = rtrim($monitorDir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'interact-inbox';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 01733, true);
+    }
+    if (is_dir($dir)) {
+        @chmod($dir, 01733);
+    }
+    return is_dir($dir);
+}
+
+function ensureInteractBin($monitorDir) {
+    $dir = rtrim($monitorDir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'interact-bin';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0700, true);
+    }
+    if (is_dir($dir)) {
+        @chmod($dir, 0700);
+    }
+    return is_dir($dir) ? $dir : null;
+}
+
+function archiveInteractClaim($path, $status) {
+    $inboxDir = dirname($path);
+    $monitorDir = dirname($inboxDir);
+    $binDir = ensureInteractBin($monitorDir);
+    if ($binDir === null) {
+        return;
+    }
+
+    $raw = @file_get_contents($path);
+    $claim = ($raw !== false) ? json_decode($raw, true) : null;
+    if (!is_array($claim)) {
+        $claim = ['rawBase64' => $raw !== false ? base64_encode($raw) : ''];
+    }
+    $record = [
+        'processedAt' => time(),
+        'status' => $status,
+        'sourceFile' => basename($path),
+        'claim' => $claim,
+    ];
+    $json = json_encode($record, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    if ($json === false) {
+        return;
+    }
+    $target = $binDir . DIRECTORY_SEPARATOR . basename($path, '.json') . '.' . $status . '.json';
+    @file_put_contents($target, $json . "\n", LOCK_EX);
+    @chmod($target, 0600);
+
+    $line = date('Y-m-d H:i:s') . ' status=' . $status . ' file=' . basename($path);
+    if (isset($claim['action'])) {
+        $line .= ' action=' . $claim['action'];
+    }
+    if (isset($claim['worker'])) {
+        $line .= ' worker=' . $claim['worker'];
+    }
+    @file_put_contents($binDir . DIRECTORY_SEPARATOR . 'proceedings.log', $line . "\n", FILE_APPEND | LOCK_EX);
+    @chmod($binDir . DIRECTORY_SEPARATOR . 'proceedings.log', 0600);
+}
+
+function processInteractInbox(&$state, $root, $monitorDir) {
+    $dir = rtrim($monitorDir, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'interact-inbox';
+    ensureInteractInbox($monitorDir);
+    if (!is_dir($dir)) {
+        return false;
+    }
+    $files = glob($dir . DIRECTORY_SEPARATOR . '*.json');
+    if (!is_array($files) || empty($files)) {
+        return false;
+    }
+
+    $changed = false;
+    sort($files);
+    foreach ($files as $path) {
+        $ok = processInteractClaimFile($state, $root, $path);
+        archiveInteractClaim($path, $ok ? 'published' : 'rejected');
+        if ($ok) {
+            $changed = true;
+        }
+        @unlink($path);
+    }
+    return $changed;
+}
+
+function processInteractClaimFile(&$state, $root, $path) {
+    $raw = @file_get_contents($path);
+    $claim = ($raw !== false) ? json_decode($raw, true) : null;
+    if (!is_array($claim)) {
+        return false;
+    }
+
+    $coin = monitorProfileCoinKey($state);
+    if ((string)valueOr($claim, 'coin', '') !== $coin) {
+        return false;
+    }
+
+    $worker = trim((string)valueOr($claim, 'worker', ''));
+    $workerKey = monitorSafeWorkerKey(valueOr($claim, 'workerKey', ''));
+    $action = trim((string)valueOr($claim, 'action', ''));
+    $valueBase64 = (string)valueOr($claim, 'valueBase64', '');
+    $signMessage = strtolower(trim((string)valueOr($claim, 'signMessage', '')));
+    $signature = trim((string)valueOr($claim, 'signature', ''));
+
+    if ($worker === '' || $workerKey === '' || ($action !== 'worker-name' && $action !== 'message-to-the-world')) {
+        return false;
+    }
+    if (!preg_match('/^[a-f0-9]{64}$/', $signMessage) || $signature === '') {
+        return false;
+    }
+
+    $value = base64_decode($valueBase64, true);
+    if ($value === false) {
+        return false;
+    }
+    $value = monitorNormalizeClaimText($value);
+    if ($action === 'worker-name') {
+        if (!preg_match('/^[A-Za-z0-9 _-]{1,20}$/', $value)) {
+            return false;
+        }
+    } else {
+        if ($value === '' || !monitorValidUtf8($value) || monitorUtf8Length($value) > 5000) {
+            return false;
+        }
+    }
+
+    $canonical = monitorCanonicalClaimText($coin, $worker, $action, $value);
+    $hash = hash('sha256', $canonical);
+    if (!hash_equals($hash, $signMessage)) {
+        return false;
+    }
+
+    $profileInfo = monitorLoadProfileByWorker($state, $root, $worker);
+    if ($profileInfo === null || $profileInfo['key'] !== $workerKey) {
+        return false;
+    }
+
+    $rpc = monitorDaemonRpc($state, 'verifymessage', [$worker, $signature, $hash]);
+    if (empty($rpc['ok']) || empty($rpc['result'])) {
+        return false;
+    }
+
+    $profile = $profileInfo['data'];
+    $now = time();
+    if (empty($profile['firstSeenAt'])) {
+        $profile['firstSeenAt'] = !empty($profile['lastSeenAt']) ? (int)$profile['lastSeenAt'] : $now;
+    }
+    $profile['claimUpdatedAt'] = $now;
+
+    if ($action === 'worker-name') {
+        $profile['workerName'] = $value;
+        if (!monitorWriteProfile($profileInfo['path'], $profile)) {
+            return false;
+        }
+        addMonitorEvent($state, 'interact', 'worker-name published worker=' . $worker . ' name=' . $value);
+        return true;
+    }
+
+    $messagePath = dirname($profileInfo['path']) . DIRECTORY_SEPARATOR . $profileInfo['key'] . '.txt';
+    if (!monitorWriteTextFile($messagePath, $value)) {
+        return false;
+    }
+    if (!monitorWriteProfile($profileInfo['path'], $profile)) {
+        return false;
+    }
+    addMonitorEvent($state, 'interact', 'message-to-the-world published worker=' . $worker);
+    return true;
+}
+
+function monitorNormalizeClaimText($value) {
+    $value = (string)$value;
+    $value = str_replace(["\r\n", "\r"], "\n", $value);
+    return trim($value);
+}
+
+function monitorCanonicalClaimText($coin, $worker, $action, $value) {
+    return "CC-MINE miner claim\n" .
+        "coin=" . $coin . "\n" .
+        "worker=" . $worker . "\n" .
+        "action=" . $action . "\n" .
+        "value=" . monitorNormalizeClaimText($value);
+}
+
+function monitorValidUtf8($value) {
+    if (function_exists('mb_check_encoding')) {
+        return mb_check_encoding($value, 'UTF-8');
+    }
+    return preg_match('//u', $value) === 1;
+}
+
+function monitorUtf8Length($value) {
+    if (function_exists('mb_strlen')) {
+        return mb_strlen($value, 'UTF-8');
+    }
+    return strlen($value);
+}
+
+function monitorLoadProfileByWorker($state, $root, $worker) {
+    $dir = monitorWorkerProfilesDir($state, $root);
+    if (!is_dir($dir)) {
+        return null;
+    }
+    $files = glob($dir . DIRECTORY_SEPARATOR . '*.json');
+    if (!is_array($files)) {
+        return null;
+    }
+    foreach ($files as $path) {
+        $raw = @file_get_contents($path);
+        $json = ($raw !== false) ? json_decode($raw, true) : null;
+        if (!is_array($json) || empty($json['worker'])) {
+            continue;
+        }
+        if ((string)$json['worker'] === (string)$worker) {
+            return ['path' => $path, 'key' => basename($path, '.json'), 'data' => $json];
+        }
+    }
+    return null;
+}
+
+function monitorDaemonRpc($state, $method, $params) {
+    $config = valueOr($state, 'config', []);
+    $daemon = valueOr($config, 'daemon', []);
+    if (!is_array($daemon)) {
+        return ['ok' => false, 'error' => 'daemon config missing'];
+    }
+    foreach (['host', 'port', 'user', 'pass'] as $key) {
+        if (!isset($daemon[$key]) || $daemon[$key] === '') {
+            return ['ok' => false, 'error' => 'daemon config incomplete'];
+        }
+    }
+    if (!function_exists('curl_init')) {
+        return ['ok' => false, 'error' => 'php curl missing'];
+    }
+
+    $url = 'http://' . $daemon['host'] . ':' . $daemon['port'];
+    $payload = json_encode([
+        'jsonrpc' => '1.0',
+        'id' => 'cc-mine-monitor-interact',
+        'method' => $method,
+        'params' => $params,
+    ]);
+
+    $ch = curl_init($url);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
+    curl_setopt($ch, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+    curl_setopt($ch, CURLOPT_USERPWD, $daemon['user'] . ':' . $daemon['pass']);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 5);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 15);
+    $response = curl_exec($ch);
+    if ($response === false) {
+        $error = curl_error($ch);
+        curl_close($ch);
+        return ['ok' => false, 'error' => $error];
+    }
+    curl_close($ch);
+
+    $decoded = json_decode($response, true);
+    if (!is_array($decoded)) {
+        return ['ok' => false, 'error' => 'invalid_json_response'];
+    }
+    if (!empty($decoded['error'])) {
+        return ['ok' => false, 'error' => 'rpc_error'];
+    }
+    return ['ok' => true, 'result' => array_key_exists('result', $decoded) ? $decoded['result'] : null];
+}
+
+function monitorWriteTextFile($path, $text) {
+    $dir = dirname($path);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0777, true);
+    }
+    if (!is_dir($dir) || !is_writable($dir)) {
+        return false;
+    }
+    $tmp = $path . '.tmp.' . getmypid() . '.' . mt_rand(1000, 9999);
+    if (@file_put_contents($tmp, $text . "\n", LOCK_EX) === false) {
+        @unlink($tmp);
+        return false;
+    }
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        return false;
+    }
+    return true;
+}
+
+function refreshWorkerProfileExtras(&$state, $root) {
+    if (empty($state['workers']) || !is_array($state['workers'])) {
+        return;
+    }
+
+    $dir = monitorWorkerProfilesDir($state, $root);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0777, true);
+    }
+
+    $profilesByWorker = [];
+    if (is_dir($dir)) {
+        $files = glob($dir . DIRECTORY_SEPARATOR . '*.json');
+        if (is_array($files)) {
+            foreach ($files as $path) {
+                $raw = @file_get_contents($path);
+                $json = ($raw !== false) ? json_decode($raw, true) : null;
+                if (!is_array($json) || empty($json['worker'])) {
+                    continue;
+                }
+                $key = basename($path, '.json');
+                $profilesByWorker[(string)$json['worker']] = ['path' => $path, 'key' => $key, 'data' => $json];
+            }
+        }
+    }
+
+    foreach ($state['workers'] as $worker => &$w) {
+        if (empty($w['firstSeenAt'])) {
+            $w['firstSeenAt'] = monitorWorkerSeenCandidate($w);
+        }
+
+        if (isset($profilesByWorker[$worker])) {
+            $profileInfo = $profilesByWorker[$worker];
+            $profile = $profileInfo['data'];
+            $path = $profileInfo['path'];
+            $w['workerKey'] = $profileInfo['key'];
+
+            $changed = false;
+            if (empty($profile['firstSeenAt'])) {
+                $profile['firstSeenAt'] = (int)$w['firstSeenAt'];
+                $changed = true;
+            }
+            if (!empty($profile['firstSeenAt'])) {
+                $w['firstSeenAt'] = (int)$profile['firstSeenAt'];
+            }
+            if (!empty($profile['workerName']) && is_string($profile['workerName'])) {
+                $w['workerName'] = $profile['workerName'];
+            }
+            if ($changed) {
+                monitorWriteProfile($path, $profile);
+            }
+            $messagePath = dirname($path) . DIRECTORY_SEPARATOR . $profileInfo['key'] . '.txt';
+            if (is_file($messagePath) && is_readable($messagePath)) {
+                $message = @file_get_contents($messagePath);
+                if ($message !== false) {
+                    $message = trim($message);
+                    if ($message !== '') {
+                        $w['message'] = $message;
+                        $w['messageTitle'] = utf8Snippet($message, 30);
+                    }
+                }
+            }
+            continue;
+        }
+
+        $key = isset($w['workerKey']) ? monitorSafeWorkerKey($w['workerKey']) : '';
+        if ($key !== '' && is_dir($dir)) {
+            $path = $dir . DIRECTORY_SEPARATOR . $key . '.json';
+            $profile = [
+                'version' => 1,
+                'coin' => monitorProfileCoinKey($state),
+                'worker' => $worker,
+                'workerKey' => $key,
+                'keyType' => strlen($key) === 40 ? 'hash160' : 'hash',
+                'updatedAt' => 0,
+                'lastSeenAt' => !empty($w['lastSeenAt']) ? (int)$w['lastSeenAt'] : 0,
+                'firstSeenAt' => !empty($w['firstSeenAt']) ? (int)$w['firstSeenAt'] : monitorWorkerSeenCandidate($w),
+            ];
+            monitorWriteProfile($path, $profile);
+        }
+    }
+    unset($w);
+}
+
+function monitorWriteProfile($path, $profile) {
+    $dir = dirname($path);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0777, true);
+    }
+    if (!is_dir($dir) || !is_writable($dir)) {
+        return false;
+    }
+    $json = json_encode($profile, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    if ($json === false) {
+        return false;
+    }
+    $tmp = $path . '.tmp.' . getmypid() . '.' . mt_rand(1000, 9999);
+    if (@file_put_contents($tmp, $json . "\n", LOCK_EX) === false) {
+        @unlink($tmp);
+        return false;
+    }
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        return false;
+    }
+    return true;
+}
+
+function utf8Snippet($text, $length) {
+    $text = trim((string)$text);
+    $length = max(1, (int)$length);
+    if (function_exists('mb_substr')) {
+        return mb_substr($text, 0, $length, 'UTF-8');
+    }
+    return strlen($text) > $length ? substr($text, 0, $length) : $text;
+}
+
 function renderWorkers($state) {
     global $options;
 
@@ -1152,8 +1759,29 @@ function renderWorkers($state) {
         } else {
             $status = valueOr($w, 'status', 'seen');
         }
-        $html .= '<tr>';
-        $html .= '<td title="' . h(valueOr($w, 'id', '-')) . '">' . h(shortWorkerId(valueOr($w, 'id', '-'))) . '</td>';
+        $firstSeenAt = !empty($w['firstSeenAt']) ? (int)$w['firstSeenAt'] : 0;
+        $workerAddress = valueOr($w, 'id', '-');
+        $workerDisplay = valueOr($w, 'workerName', '');
+        if ($workerDisplay === '') {
+            $workerDisplay = shortWorkerId($workerAddress);
+        }
+        $message = valueOr($w, 'message', '');
+        $workerKey = monitorSafeWorkerKey(valueOr($w, 'workerKey', ''));
+        $messageKey = $workerKey;
+        $title = $message !== '' ? utf8Snippet($message, 30) : $workerAddress;
+        if ($message === '' && $firstSeenAt > 0) {
+            $title .= ' firstSeen=' . date('Y-m-d H:i:s', $firstSeenAt);
+        }
+        $rowClass = $message !== '' ? ' class="worker-with-message"' : '';
+        $cellAttrs = ' title="' . h($title) . '" data-worker-address="' . h($workerAddress) . '"';
+        if ($workerKey !== '') {
+            $cellAttrs .= ' data-worker-key="' . h($workerKey) . '"';
+        }
+        if ($message !== '' && $messageKey !== '') {
+            $cellAttrs .= ' class="worker-message-cell" data-worker-message-key="' . h($messageKey) . '"';
+        }
+        $html .= '<tr' . $rowClass . '>';
+        $html .= '<td' . $cellAttrs . '>' . h($workerDisplay) . '</td>';
         $html .= '<td>' . h($status) . '</td>';
         $html .= '<td>' . h($age) . '</td>';
         $html .= '<td>' . h(valueOr($w, 'diff', '-')) . '</td>';
