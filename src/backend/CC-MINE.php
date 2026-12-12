@@ -1,11 +1,15 @@
 <?php
-/* [CC-Stratum-3-259]
-CommunityCoins CC-MINE PHP server
-Summary: keeps the 257 jobmap lifetime fix and removes unnecessary jobId string casts.
+/* [CC-Stratum-3-260]
+CommunityCoins CC-MINE PHP server - jobmap fixes and client input hardening
+Base: - Derived from CC-Stratum-3-259
+Changes:
+- [CC-Stratum-3-260] Integrates client input hardening from the independent 3-257 security build (derived from 3-256).
+- Preserves the original 3-257 jobmap lifetime fix and all subsequent 3-259 changes.
+- Retains bounded requests, centralized validation, per-request exception containment, password redaction and dedicated security logging.
 Full changelog moved to CC-MINE-HISTORY.md.
 */
-define('CC_STRATUM_VERSION', 'CC-Stratum-3-259');
-define('CC_STRATUM_VERSION_SUMMARY', 'Keeps the 257 jobmap lifetime fix and removes unnecessary jobId string casts.');
+define('CC_STRATUM_VERSION', 'CC-Stratum-3-260');
+define('CC_STRATUM_VERSION_SUMMARY', 'Preserves 3-259 jobmap fixes and integrates client input hardening from the independent 3-257 security build.');
 
 $config = [
     // Required / identity defaults. conf.php normally supplies real coin/RPC/reward values.
@@ -574,6 +578,25 @@ function handleSocketRequests($deadline) {
 
     global $sessions, $config;
 
+    // Incoming line limit (excluding LF, allowing a trailing CR). Do not limit outgoing work.
+    $maxRequestBytes = 65536;
+    $logInvalid = function($sock, $connectionId, $reason, $bytes, $method = '') {
+        $peer = @stream_socket_get_name($sock, true);
+        $dir = logDirPath() . 'security';
+        if (!is_dir($dir)) { @mkdir($dir, 0750, true); }
+        $entry = 'INVALID_REQUEST connection=' . $connectionId .
+            ' peer=' . ($peer === false ? '-' : $peer) .
+            ' reason=' . $reason . ' bytes=' . $bytes .
+            ' method=' . json_encode(substr($method, 0, 128), JSON_INVALID_UTF8_SUBSTITUTE);
+        // Never store raw rejected payloads or credentials here.
+        if (is_dir($dir) && is_writable($dir)) {
+            $ok = @file_put_contents($dir . DIRECTORY_SEPARATOR . 'invalid_requests.log', timestampedLogLine($entry) . "\n", FILE_APPEND | LOCK_EX);
+            if ($ok !== false) {return;}
+        }
+        // Keep evidence visible even when the dedicated log cannot be written.
+        error_log(timestampedLogLine($entry . ' securityLogWriteFailed'));
+    };
+
     if ($server === null) {
         $server = stream_socket_server(
             'tcp://' . $config['listenHost'] . ':' . $config['listenPort'],
@@ -655,33 +678,67 @@ function handleSocketRequests($deadline) {
                     ' hex=' . bin2hex(substr($buffers[$connectionId], 0, 16)) .
                     ' verdict=' . ($preambleReason === '' ? 'stratum' : $preambleReason));
                 if ($preambleReason !== '') {
+                    $logInvalid($sock, $connectionId, $preambleReason, strlen($buffers[$connectionId]));
                     closeClient($connectionId, $clients, $buffers, $preambleReason);
                     continue;
                 }
             }
 
-            while (($pos = strpos($buffers[$connectionId], "
-")) !== false) {
+            while (($pos = strpos($buffers[$connectionId], "\n")) !== false) {
+                if ($pos > $maxRequestBytes + 1) {
+                    $logInvalid($sock, $connectionId, 'requestTooLong', $pos);
+                    closeClient($connectionId, $clients, $buffers, 'request_too_long');
+                    continue 2;
+                }
                 $line = substr($buffers[$connectionId], 0, $pos);
                 $buffers[$connectionId] = substr($buffers[$connectionId], $pos + 1);
                 $line = rtrim($line, "\r");
 
                 if ($line === '') {continue;}
-
-                logDebug('REQ[' . $connectionId . ']: ' . $line);
-                stratumWireLogClient($connectionId, $line);
-
-                $responses = handleClientRequest($connectionId, $line);
-                foreach ($responses as $response) {
-                    if ($response === null) {continue;}
-
-                    if (!writeMinerLine($sock, $connectionId, $response)) {
-                        logDebug('WRITE_FAIL connection=' . $connectionId . ' bytes=' . strlen($response));
-                        closeClient($connectionId, $clients, $buffers, 'write_failed');
-                        continue 2;
-                    }
+                if (strlen($line) > $maxRequestBytes) {
+                    $logInvalid($sock, $connectionId, 'requestTooLong', strlen($line));
+                    closeClient($connectionId, $clients, $buffers, 'request_too_long');
+                    continue 2;
                 }
-                @fflush($sock);
+
+                $method = '';
+                try {
+                    $id = null;
+                    $reason = validateClientRequest($line, $id, $method);
+                    if ($reason !== '') {
+                        $logInvalid($sock, $connectionId, $reason, strlen($line), $method);
+                        if ($reason !== 'unknownMethod') {
+                            addConnectionPenalty($connectionId, 1, $reason);
+                        }
+                        $message = $reason === 'unknownMethod' ? 'Unknown method' :
+                            ($reason === 'invalidJson' ? 'Invalid JSON' : 'Invalid request');
+                        $responses = [E($id, 20, $message)];
+                    } else {
+                        logDebug('REQ[' . $connectionId . ']: ' . stratumWireSanitizeJsonLine($line));
+                        stratumWireLogClient($connectionId, $line);
+                        $responses = handleClientRequest($connectionId, $line);
+                    }
+
+                    foreach ($responses as $response) {
+                        if ($response === null) {continue;}
+                        if (!writeMinerLine($sock, $connectionId, $response)) {
+                            logDebug('WRITE_FAIL connection=' . $connectionId . ' bytes=' . strlen($response));
+                            closeClient($connectionId, $clients, $buffers, 'write_failed');
+                            continue 3; // Skip the closed socket, not just its next buffered line.
+                        }
+                    }
+                    @fflush($sock);
+                } catch (\Throwable $e) {
+                    $logInvalid($sock, $connectionId, 'handlerException:' . get_class($e) .
+                        ':' . basename($e->getFile()) . ':' . $e->getLine(), strlen($line), $method);
+                    closeClient($connectionId, $clients, $buffers, 'handler_exception');
+                    continue 2;
+                }
+            }
+            // Bound only the unfinished line, not a batch of complete valid requests.
+            if (strlen($buffers[$connectionId]) > $maxRequestBytes + 1) {
+                $logInvalid($sock, $connectionId, 'bufferTooLong', strlen($buffers[$connectionId]));
+                closeClient($connectionId, $clients, $buffers, 'buffer_too_long');
             }
         }
     }
@@ -1121,6 +1178,78 @@ function detectNonStratumPreamble($buffer) {
 
     if ($b0 < 0x20 && $b0 !== 0x0a && $b0 !== 0x0d && $b0 !== 0x09) {
         return 'binary_garbage';
+    }
+
+    return '';
+}
+
+// Validate the external protocol envelope before any logging or handler state changes.
+// Return an empty string on success or a fixed, log-safe rejection reason.
+function validateClientRequest($line, &$id, &$method) {
+    $id = null;
+    $method = '';
+    $request = json_decode($line);
+    if (json_last_error() !== JSON_ERROR_NONE) {return 'invalidJson';}
+    if (!is_object($request)) {return 'invalidRequestObject';}
+
+    if (isset($request->id)) {
+        if (!is_string($request->id) && !is_int($request->id) &&
+            !(is_float($request->id) && is_finite($request->id))) {return 'invalidId';}
+        $id = $request->id;
+    }
+    if (!isset($request->method) || !is_string($request->method) || $request->method === '') {
+        return 'invalidMethod';
+    }
+    $method = $request->method;
+    if (!in_array($method, ['mining.subscribe', 'mining.authorize', 'mining.submit',
+        'mining.get_transactions', 'mining.extranonce.subscribe', 'mining.suggest_difficulty',
+        'client.get_version', 'mining.configure'], true)) {return 'unknownMethod';}
+
+    // Missing/null params remain equivalent to [] for optional-parameter calls.
+    $params = isset($request->params) ? $request->params : [];
+    if (!is_array($params)) {return 'invalidParams';}
+
+    // Worker names also become wire-log filenames. Prevent control characters and long names.
+    $safeWorker = function($value) {
+        return is_string($value) && strlen($value) <= 200 && !preg_match('/[\x00-\x1f\x7f]/', $value);
+    };
+    $safeJobId = function($value) {
+        return is_int($value) || (is_string($value) && !preg_match('/[\x00-\x1f\x7f]/', $value));
+    };
+
+    switch ($method) {
+        case 'mining.subscribe':
+            if (isset($params[0]) && (!is_string($params[0]) || preg_match('/[\x00-\x1f\x7f]/', $params[0]))) {return 'invalidSubscriptionAgent';}
+            if (isset($params[1]) && !is_string($params[1]) && !is_int($params[1])) {return 'invalidSubscriptionId';}
+            break;
+        case 'mining.authorize':
+            if (!isset($params[0]) || !$safeWorker($params[0])) {return 'invalidWorker';}
+            if (isset($params[1]) && !is_string($params[1])) {return 'invalidPassword';}
+            // Ensure the existing password-redacting logger can re-encode this request.
+            if (isset($params[1]) && json_encode($request) === false) {return 'invalidJsonValue';}
+            break;
+        case 'mining.submit':
+            if (count($params) < 5) {return 'invalidSubmitParams';}
+            if (!$safeWorker($params[0])) {return 'invalidWorker';}
+            if (!$safeJobId($params[1])) {return 'invalidJobId';}
+            for ($i = 2; $i < 5; $i++) {
+                if (!is_string($params[$i])) {return 'invalidSubmitField';}
+            }
+            break;
+        case 'mining.get_transactions':
+            if (!isset($params[0]) || !$safeJobId($params[0])) {return 'invalidJobId';}
+            break;
+        case 'mining.suggest_difficulty':
+            if (!isset($params[0]) || !is_numeric($params[0]) ||
+                !is_finite((float)$params[0]) || (float)$params[0] <= 0) {return 'invalidDifficulty';}
+            break;
+        case 'mining.configure':
+            if (!isset($params[0]) || !is_array($params[0])) {return 'invalidExtensions';}
+            foreach ($params[0] as $extension) {
+                if (!is_string($extension) || $extension === '' || preg_match('/[\x00-\x1f\x7f]/', $extension)) {return 'invalidExtension';}
+            }
+            if (isset($params[1]) && !is_object($params[1]) && $params[1] !== []) {return 'invalidExtensionOptions';}
+            break;
     }
 
     return '';
@@ -3522,13 +3651,15 @@ function stratumWireWorkerName($connectionId, $line = null) {
         if (is_array($request)
             && isset($request['method'])
             && $request['method'] === 'mining.authorize'
-            && !empty($request['params'][0])) {
-            return (string)$request['params'][0];
+            && isset($request['params']) && is_array($request['params'])
+            && isset($request['params'][0]) && is_string($request['params'][0])
+            && $request['params'][0] !== '') {
+            return $request['params'][0];
         }
     }
 
-    if (isset($sessions[$connectionId]['worker']) && $sessions[$connectionId]['worker'] !== null && $sessions[$connectionId]['worker'] !== '') {
-        return (string)$sessions[$connectionId]['worker'];
+    if (isset($sessions[$connectionId]['worker']) && is_string($sessions[$connectionId]['worker']) && $sessions[$connectionId]['worker'] !== '') {
+        return $sessions[$connectionId]['worker'];
     }
 
     return 'connection-0';
