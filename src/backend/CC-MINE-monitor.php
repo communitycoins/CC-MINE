@@ -1,19 +1,51 @@
 <?php
-/* [CC-MINE-monitor-023]
+/* [CC-MINE-monitor-024]
 CommunityCoins CC-MINE monitor tailer.
+Base: - Derived from CC-MINE-monitor-023
 
 Changes:
+- [CC-MINE-monitor-024] Shows time since last invalid request using a bounded read of the separate security log.
 - [CC-MINE-monitor-023] Builds worker_static.html from worker profile files first, so manual changes in workers/<coin>/ are picked up.
+- [CC-MINE-monitor-021] Builds worker_static.html from the enriched monitor worker state first, so names and messages match the displayed worker rows.
+- [CC-MINE-monitor-020] Writes worker_static.html for one-time dashboard startup loading: names, firstSeenAt and full messages.
 - [CC-MINE-monitor-019] Writes worker_messages.json for one-time dashboard startup loading and allows 5k message-to-the-world text.
 - [CC-MINE-monitor-018] Adds interact-bin proceedings archive for Interact claims.
 - [CC-MINE-monitor-017] Raises Interact worker-name limit to 20 characters and allows spaces.
 - [CC-MINE-monitor-016] Owns Interact publishing: creates monitor/interact-inbox, verifies queued signed claims, then writes workerName and message files as the monitor user.
 - [CC-MINE-monitor-015] Adds miner identity/profile enrichment: firstSeenAt, optional workerName, and message-to-the-world display from worker profile files.
+- [CC-MINE-monitor-013] Treats flushed as a separate deferred-queue resolution metric instead of a submit-classification summand, counts per-worker queue purges/clears as flushed, and labels the submit equation as submits= direct+ throttled+ stale.
+- [CC-MINE-monitor-012] Reorganizes worker submit accounting as submits= direct+ throttled+ stale+ flushed, removes conn/job from the worker table, and uses compact last-status labels.
+- [CC-MINE-monitor-011] Adds stale counters to worker and summary views, including stale submits dropped after an already accepted prevhash.
+- [CC-MINE-monitor-010] Reads unix ts= log fields when available and emits
+  local-time spans in dashboard fragments; old logs without ts= still fall back
+  to parsed log timestamps.
+- [CC-MINE-monitor-009] Shows workers that were seen today via profile/work-sent
+  runtime events even before their first submit.
+- [CC-MINE-monitor-008] Stops tailing stratumDebug.log for monitor state;
+  throttleFlush/queue state is now read from runtime stratum.log.
+
+- [CC-MINE-monitor-007] Follows CC-Stratum-3-241 submit-silence connection-kick wording and config fields.
+- [CC-MINE-monitor-006] Calms overall health wording and only shows
+  disconnect live-events prominently when a worker is attached. Anonymous
+  read_eof disconnects still count in totals but no longer look alarming.
+- [CC-MINE-monitor-005] Treats CONFIG_NO_SUBMIT_RECONNECT as configuration
+  instead of a live no-submit reconnect event, preventing a startup false positive.
+- [CC-MINE-monitor-004] Adds a combined blocksFound column to the workers
+  section so direct and throttleFlush achievements are visible at a glance.
+- [CC-MINE-monitor-003] Bootstraps static config from conf.php so the dashboard
+  has coin/port/target/policy values even when the monitor starts after CC-MINE,
+  and tracks active connections separately from total connects/disconnects.
+- [CC-MINE-monitor-002] Adds workers.html and explorer.html, writes state.check
+  before the dashboard fetches larger state/fragments, and archives/truncates log
+  files at midnight. Worker ids are shortened for display. The monitor still
+  starts at EOF by default and only tails appended log bytes.
+- [CC-MINE-monitor-001] Initial tailer: renders overall, current block,
+  5-minute summaries and live events from CC-MINE logs.
 
 PHP <= 7.3, no classes, no external dependencies.
 */
 
-define('CC_MINE_MONITOR_VERSION', 'CC-MINE-monitor-023');
+define('CC_MINE_MONITOR_VERSION', 'CC-MINE-monitor-024');
 
 $options = parseMonitorOptions($argv);
 $root = rtrim($options['root'], DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
@@ -1243,7 +1275,32 @@ function writeWorkerStaticHtml($monitorDir, $state, $root, $force) {
     }
 }
 
+function lastInvalidRequestAge($logsDir) {
+    $path = $logsDir . 'security' . DIRECTORY_SEPARATOR . 'invalid_requests.log';
+    clearstatcache(true, $path);
+    if (!is_file($path)) {return '-';}
+    $fh = @fopen($path, 'rb');
+    if (!$fh) {return 'Unavailable';}
+
+    $stat = fstat($fh);
+    $size = $stat ? $stat['size'] : 0;
+    $start = max(0, $size - 8192);
+    $tail = '';
+    if ($size > 0 && fseek($fh, $start) === 0) {
+        $tail = fread($fh, $size - $start);
+    }
+    fclose($fh);
+
+    if ($tail === false || $tail === '') {return '-';}
+    // Only consider complete log records, not an append still in progress.
+    if (!preg_match_all('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ts=([0-9]{9,11}) INVALID_REQUEST [^\r\n]*\r?\n/m', $tail, $matches)) {
+        return '-';
+    }
+    return formatSeconds(time() - (int)end($matches[1]));
+}
+
 function renderOverall($state) {
+    global $logsDir;
     $c = $state['counters'];
     $cfg = $state['config'];
     $uptime = time() - (int)$state['startedAt'];
@@ -1267,6 +1324,7 @@ function renderOverall($state) {
     $html .= row('Queue', 'added=' . $c['queueAdded'] . ' stalePurged=' . $c['queueStalePurged'] . ' cleared=' . $c['queueCleared']);
     $html .= row('Connections', 'active=' . count($state['activeConnections']) . ' connects=' . $c['connects'] . ' disconnects=' . $c['disconnects'] . ' noSubmitReconnects=' . $c['noSubmitReconnects']);
     $html .= row('Last summary', 'MH/s=' . valueOr($last, 'intervalNominalMHs', '-') . ' lastSubmitAge=' . valueOr($last, 'lastSubmitAge', '-') . ' maxGap=' . valueOr($last, 'intervalMaxSubmitGap', '-'));
+    $html .= row('Time since last invalid request', lastInvalidRequestAge($logsDir));
     $html .= '</table>';
     return $html;
 }
